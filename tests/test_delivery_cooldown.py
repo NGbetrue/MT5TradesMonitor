@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from monitor import notify
+from monitor.cooldown import CooldownPolicy
 from monitor.store import Store
 
 
@@ -97,6 +98,11 @@ class DeliveryCooldownTests(unittest.TestCase):
     def sample(self, account, profit, margin_level=200):
         self.store.sample(account, self.identities[account], 'Synthetic', 'USD', profit, now=self.now,
                           margin=10, margin_level=margin_level)
+
+    def recross(self, account, profit=-25):
+        self.sample(account, 0)
+        self.sample(account, profit)
+        self.drain()
 
     def drain(self):
         for _ in range(100):
@@ -208,7 +214,7 @@ class DeliveryCooldownTests(unittest.TestCase):
                 self.drain()
                 self.assertEqual(self.counts()['voice'], attempts + 2)
 
-    def test_smtp_aliases_share_by_mailbox_but_accounts_reasons_and_distinct_mailboxes_are_independent(self):
+    def test_default_shares_smtp_mailbox_across_accounts_and_reasons_but_not_distinct_recipients(self):
         self.target('smtp1', 'smtp', **MAIL)
         self.target('smtp2', 'smtp', **{**MAIL, 'host': 'relay.example.invalid', 'user': 'different',
                                         'recipient': 'Watch@example.invalid', 'password': 'other-secret'})
@@ -218,20 +224,21 @@ class DeliveryCooldownTests(unittest.TestCase):
         self.sample(account, -21)
         self.sample(another, -22)
         self.drain()
-        self.assertEqual(Counter(row[0].lower() for row in self.mails), {'watch@example.invalid': 2, 'different@example.invalid': 1})
+        self.assertEqual(Counter(row[0].lower() for row in self.mails), {'watch@example.invalid': 1, 'different@example.invalid': 1})
+        self.assertTrue(all(self.identities[account] in row[1] and self.identities[another] not in row[1] for row in self.mails))
         self.sample(account, -24, margin_level=90)
         self.drain()
-        self.assertEqual(len(self.mails), 5)
+        self.assertEqual(len(self.mails), 2)
         self.now = self.start + 299.999
         self.sample(account, 0)
         self.sample(account, -23)
         self.drain()
-        self.assertEqual(len(self.mails), 5)
+        self.assertEqual(len(self.mails), 2)
         self.now = self.start + 300
         self.sample(account, 0)
         self.sample(account, -23)
         self.drain()
-        self.assertEqual(len(self.mails), 7)
+        self.assertEqual(len(self.mails), 4)
         self.assertTrue(all('23.00 美元' in row[1] for row in self.mails[-2:]))
 
     def test_qq_shared_alias_suppression_skips_token_and_group_request(self):
@@ -255,6 +262,111 @@ class DeliveryCooldownTests(unittest.TestCase):
         self.drain()
         self.assertEqual(self.counts(), {'token': 6, 'group': 6})
         self.assertNotIn(QQ['group_openid'], '\n'.join(self.store._db.iterdump()))
+
+    def test_shared_normal_and_spug_windows_block_other_accounts_and_risk_types_at_separate_boundaries(self):
+        self.store.set_cooldown_policy(CooldownPolicy('shared', 2, 3))
+        self.target('mail', 'smtp', **MAIL)
+        self.target('qq', 'qq', **QQ)
+        self.target('hook', 'webhook', url='https://notify.example.invalid/alert')
+        self.target('spug', 'spug_xsend', token=VOICE, channels=['voice', 'app', 'mail'])
+        targets = ('mail', 'qq', 'hook', 'spug')
+        first, second = self.account(*targets, margin='100'), self.account(*targets, margin='100')
+
+        def assert_sent(normal, spug):
+            self.assertEqual(len(self.mails), normal)
+            self.assertEqual(self.counts(), {'token': normal, 'group': normal, 'webhook': normal, 'voice': spug, 'spug-text': spug})
+
+        self.sample(first, -21)
+        self.drain()
+        assert_sent(1, 1)
+        self.restart()
+        self.now = self.start + 119.999
+        self.sample(second, -1, margin_level=90)
+        self.drain()
+        assert_sent(1, 1)
+        self.now = self.start + 120
+        self.store.failure(second, 'offline', '本机合成断线事件', now=self.now)
+        self.drain()
+        assert_sent(2, 1)
+        self.assertIn(self.identities[second], self.mails[-1][1])
+        self.assertIn('数据中断', self.mails[-1][1])
+        self.now = self.start + 179.999
+        self.sample(second, -22)
+        self.drain()
+        assert_sent(2, 1)
+        self.now = self.start + 180
+        self.sample(second, -22, margin_level=85)
+        self.drain()
+        assert_sent(2, 2)
+        text, voice = [row[2] for row in self.requests[-2:]]
+        self.assertEqual(voice, {'channel': 'voice', 'title': '保证金告警'})
+        self.assertEqual(text['channel'], 'mail|app')
+        self.assertIn('85.00%', text['content'])
+        self.assertIn(self.identities[second], text['content'])
+
+    def test_switching_account_scope_preserves_each_sender_and_shared_mode_uses_most_recent_attempt(self):
+        self.store.set_cooldown_policy(CooldownPolicy('shared', 1, 1))
+        self.target('mail', 'smtp', **MAIL)
+        self.target('personal', 'spug_xsend', token=VOICE, channels=['voice', 'app'])
+        first, second = self.account('mail', 'personal'), self.account('mail', 'personal')
+        self.recross(first)
+        self.now = self.start + 30
+        self.store.set_cooldown_policy(CooldownPolicy('account', 1, 1))
+        self.recross(first)
+        self.assertEqual(len(self.mails), 1)
+        self.recross(second)
+        self.assertEqual(len(self.mails), 2)
+        self.assertEqual(self.counts(), {'voice': 2, 'spug-text': 2})
+        self.assertIn(self.identities[second], self.mails[-1][1])
+        self.store.failure(second, 'offline', '同一账户的不同告警原因', now=self.now)
+        self.drain()
+        self.assertEqual(len(self.mails), 2)
+        self.assertEqual(self.counts(), {'voice': 2, 'spug-text': 2})
+        self.now = self.start + 35
+        self.store.set_cooldown_policy(CooldownPolicy('shared', 1, 1))
+        self.restart()
+        self.now = self.start + 89.999
+        self.recross(first)
+        self.assertEqual(len(self.mails), 2)
+        self.assertEqual(self.counts(), {'voice': 2, 'spug-text': 2})
+        self.now = self.start + 90
+        self.recross(first)
+        self.assertEqual(len(self.mails), 3)
+        self.assertIn(self.identities[first], self.mails[-1][1])
+        self.assertEqual(self.counts(), {'voice': 3, 'spug-text': 3})
+
+    def test_live_minute_changes_measure_from_attempt_not_edit_or_restart_and_do_not_replay_suppressed_events(self):
+        self.target('qq', 'qq', **QQ)
+        self.target('spug', 'spug_xsend', token=VOICE, channels=['voice'])
+        account = self.account('qq', 'spug')
+        self.recross(account)
+        self.now = self.start + 5
+        self.store.set_cooldown_policy(CooldownPolicy('shared', 4, 2))
+        self.now = self.start + 119.999
+        self.recross(account)
+        self.assertEqual(self.counts(), {'token': 1, 'group': 1, 'voice': 1})
+        self.now = self.start + 120
+        self.recross(account)
+        self.assertEqual(self.counts(), {'token': 1, 'group': 1, 'voice': 2})
+        self.now = self.start + 150
+        self.store.set_cooldown_policy(CooldownPolicy('shared', 8, 5))
+        self.restart()
+        for elapsed in (240, 419.999):
+            self.now = self.start + elapsed
+            self.recross(account)
+        self.assertEqual(self.counts(), {'token': 1, 'group': 1, 'voice': 2})
+        self.now = self.start + 420
+        self.drain()
+        self.assertEqual(self.counts(), {'token': 1, 'group': 1, 'voice': 2})
+        self.recross(account)
+        self.assertEqual(self.counts(), {'token': 1, 'group': 1, 'voice': 3})
+        self.now = self.start + 479.999
+        self.store.queue_test(account_id=account, expected_spug={'spug'})
+        self.recross(account)
+        self.assertEqual(self.counts(), {'token': 2, 'group': 2, 'voice': 4})
+        self.now = self.start + 480
+        self.recross(account)
+        self.assertEqual(self.counts(), {'token': 3, 'group': 3, 'voice': 4})
 
     def test_one_account_click_collapses_identical_spug_recipients_only_inside_that_click(self):
         self.target('first', 'spug_xsend', token=VOICE, channels=['voice', 'app'])
@@ -321,6 +433,23 @@ class DeliveryCooldownTests(unittest.TestCase):
         self.drain()
         self.assertEqual(self.counts(), {'token': 2, 'group': 1})
 
+    def test_qq_checks_current_policy_again_after_fetching_an_access_token(self):
+        self.store.set_cooldown_policy(CooldownPolicy('account', 1, 2))
+        self.target('group', 'qq', **QQ)
+        first, second = self.account('group'), self.account('group')
+        self.recross(first)
+        def switch_to_shared():
+            self.store.set_cooldown_policy(CooldownPolicy('shared', 1, 2))
+            return {'access_token': 'synthetic-access-token'}
+        self.now = self.start + 59
+        self.replies['token'] = switch_to_shared
+        self.recross(second)
+        self.assertEqual(self.counts(), {'token': 2, 'group': 1}, '令牌成功不代表已授权发群消息')
+        self.replies.clear()
+        self.now = self.start + 60
+        self.recross(second)
+        self.assertEqual(self.counts(), {'token': 3, 'group': 2})
+
     def test_repeated_user_tests_send_smtp_webhook_and_qq_even_after_providers_reject_or_automatic_alerts(self):
         self.target('mail', 'smtp', **MAIL)
         self.target('hook', 'webhook', url='https://notify.example.invalid/alert')
@@ -368,7 +497,12 @@ class DeliveryCooldownTests(unittest.TestCase):
         self.restart()
         self.store.failure(account, 'offline', '断线测试', now=self.now)
         self.drain()
-        self.assertEqual(self.counts(), {'feishu': 2, 'webhook': 4}, '相同账户的断线与浮亏应独立')
+        self.assertEqual(self.counts(), {'feishu': 1, 'webhook': 2}, '重启后断线与浮亏也共用实际目的地的窗口')
+        self.now = self.start + 300
+        self.sample(account, 0)
+        self.store.failure(account, 'offline', '已恢复后再次断线', now=self.now)
+        self.drain()
+        self.assertEqual(self.counts(), {'feishu': 2, 'webhook': 4})
 
     def test_only_failed_email_retries_after_cooldown_successful_webhook_does_not_repeat(self):
         self.target('hook', 'webhook', url='https://notify.example.invalid/alert')
@@ -389,6 +523,33 @@ class DeliveryCooldownTests(unittest.TestCase):
         self.assertEqual((len(self.mails), self.counts()), (2, {'webhook': 1}))
         self.assertEqual(len(self.store.history()), 2)
 
+    def test_changed_normal_interval_reschedules_existing_automatic_email_retry_from_last_attempt(self):
+        self.target('mail', 'smtp', **MAIL)
+        self.target('hook', 'webhook', url='https://notify.example.invalid/alert')
+        account = self.account('mail', 'hook')
+        self.replies['smtp'] = smtplib.SMTPDataError(452, b'synthetic rejection')
+        self.recross(account)
+        self.now = self.start + 30
+        self.store.set_cooldown_policy(CooldownPolicy('shared', 1, 2))
+        self.now = self.start + 59.999
+        self.drain()
+        self.assertEqual(len(self.mails), 1)
+        self.now = self.start + 60
+        self.drain()
+        self.assertEqual(len(self.mails), 2)
+        self.now = self.start + 61
+        self.store.set_cooldown_policy(CooldownPolicy('shared', 4, 2))
+        self.restart()
+        self.replies.clear()
+        self.now = self.start + 299.999
+        self.drain()
+        self.assertEqual(len(self.mails), 2)
+        self.now = self.start + 300
+        self.drain()
+        self.assertEqual([row[2] - self.start for row in self.mails], [0, 60, 300])
+        self.assertEqual(len({row[1] for row in self.mails}), 1)
+        self.assertEqual(self.counts(), {'webhook': 1})
+
     def test_first_dispatch_after_v7_upgrade_links_old_feishu_alias_without_scanning_unused_credentials(self):
         self.target('used', 'feishu', url=FEISHU)
         self.target('new-alias', 'webhook', url=FEISHU)
@@ -407,7 +568,8 @@ class DeliveryCooldownTests(unittest.TestCase):
         self.sample(account, 0)
         self.store.update_account(account, target_ids=['new-alias', 'other-mail'])
         self.store._db.executescript('DROP TRIGGER IF EXISTS finish_manual_batch; DROP INDEX IF EXISTS open_manual_batch; '
-                                     'DROP TABLE IF EXISTS manual_test_dispatches; ALTER TABLE deliveries DROP COLUMN title; DROP TABLE delivery_cooldowns; '
+                                     'DROP TABLE IF EXISTS manual_test_dispatches; ALTER TABLE deliveries DROP COLUMN retry_anchor; '
+                                     'ALTER TABLE deliveries DROP COLUMN title; DROP TABLE delivery_cooldowns; '
                                      'DROP TABLE delivery_destination_keys; PRAGMA user_version=7;')
         self.now = self.start
         self.restart()

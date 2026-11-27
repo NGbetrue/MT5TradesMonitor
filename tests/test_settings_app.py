@@ -17,6 +17,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTime, QTimer
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
 
+from monitor.cooldown import CooldownPolicy
 from monitor.dialogs import RoutingDialog, TargetDialog
 from monitor.overview import PNL, STATE, UPDATED
 from monitor.schedule import MonitorSchedule
@@ -108,6 +109,16 @@ class SettingsAppTests(unittest.TestCase):
         page.margin_edit.setText(margin)
         page.save_defaults_button.click()
         self.assertIn("已保存", page.defaults_note.text())
+
+    def save_policy(self, window, policy):
+        page = window.settings_page
+        page.tabs.setCurrentIndex(1)
+        page.scope_box.setCurrentIndex(page.scope_box.findData(policy.scope))
+        page.normal_minutes_edit.setText(str(policy.normal_minutes))
+        page.spug_minutes_edit.setText(str(policy.spug_minutes))
+        page.save_cooldown_button.click()
+        self.assertEqual(window.workspace.store.cooldown_policy(), policy)
+        self.assertIn('已保存', page.cooldown_note.text())
 
     def add_target_ui(self, window, kind, name, config):
         page = window.settings_page
@@ -381,6 +392,30 @@ class SettingsAppTests(unittest.TestCase):
         self.assertNotRegex(job['text'], 'MT5 账号|MT5 服务器|监控 VPS|美元|%')
         self.assertIn("已记录 1 个目标的测试请求", window.note.text())
         self.assertIn("实际发送结果见下表", window.note.text())
+
+    @WINDOWS_DPAPI
+    def test_check_certificate_from_dirty_target_editor_does_not_change_grants_history_or_vault(self):
+        window = self.window('spug-tls-only')
+        key = self.add_target_ui(window, 'spug_xsend', '值班 App', SPUG)
+        account = self.account_with(window, 1, [key])
+        store = window.workspace.store
+        editor = self.edit_target_ui(window, key)
+        editor.name_edit.setText('未保存的目标备注')
+        editor.fields['token'].clear()
+        with patch('monitor.spug.check_tls', return_value='模拟证书验证通过。') as probe, patch('monitor.ui._message') as prompt:
+            editor.tls_check_button.click()
+            self.wait_for(editor.tls_check_button.isEnabled)
+            probe.assert_called_once_with()
+            prompt.assert_not_called()
+        self.assertEqual(editor.tls_status.text(), '模拟证书验证通过。')
+        self.assertEqual(editor.name_edit.text(), '未保存的目标备注')
+        self.assertIs(window.stack.currentWidget(), window.settings_page)
+        stored = window.workspace.target_for_edit(key)
+        self.assertEqual((stored['name'], stored['config']), ('值班 App', SPUG))
+        self.assertEqual(self.routing(window, account), {key})
+        self.assertEqual(store.history(), [])
+        self.assertIsNone(store.claim())
+        editor.reject()
 
     def test_account_mixed_targets_cancel_all_or_record_xsend_with_separate_voice_title(self):
         window = self.window("account-paid")
@@ -769,6 +804,66 @@ class SettingsAppTests(unittest.TestCase):
         self.assertEqual(window.workspace.store.targets(), [])
         self.assertEqual(window.workspace.store.defaults(), {"threshold": "50.00", "margin_threshold": None})
 
+    def test_policy_is_global_survives_restart_and_dirty_draft_blocks_update_and_transfer(self):
+        window = self.window('policy-forms')
+        page = window.settings_page
+        defaults = window.workspace.store.defaults()
+        page.tabs.setCurrentIndex(1)
+        page.normal_minutes_edit.setText('16')
+        self.assertFalse(window._safe_to_update())
+        with patch('monitor.ui.choose_file') as picker:
+            for importing in (True, False):
+                window._choose_transfer(importing)
+            picker.assert_not_called()
+        window.nav[0].click()
+        window.nav[2].click()
+        self.assertEqual(page.normal_minutes_edit.text(), '16')
+        page.threshold_edit.setText('105')
+        policy = CooldownPolicy('account', 16, 70)
+        self.save_policy(window, policy)
+        self.assertEqual(page.threshold_edit.text(), '105')
+        self.assertEqual(window.workspace.store.defaults(), defaults)
+        self.assertFalse(window._safe_to_update())
+        page.restore_defaults_button.click()
+        self.assertTrue(window._safe_to_update())
+        window.shutdown()
+        self.wait_for(window.workspace.drained)
+        window.hide()
+        reopened = self.window('policy-forms')
+        self.assertEqual(reopened.workspace.store.cooldown_policy(), policy)
+        current = reopened.settings_page
+        self.assertEqual((current.scope_box.currentData(), current.normal_minutes_edit.text(), current.spug_minutes_edit.text()), ('account', '16', '70'))
+
+    def test_saved_scope_controls_only_shared_recipients_across_loss_and_margin_alerts(self):
+        for scope in ('shared', 'account'):
+            with self.subTest(scope=scope):
+                window = self.window('scope-' + scope)
+                self.wait_for(lambda: '未发现' in window.workspace.discovery_status)
+                store = window.workspace.store
+                self.save_policy(window, CooldownPolicy(scope, 9, 60))
+                for name, key in (('当班邮箱', 'common'), ('单独授权', 'separate')):
+                    store.add_target(name, 'smtp', key)
+                first = self.account_with(window, 1, ['common'])
+                second = self.account_with(window, 2, ['common', 'separate'])
+                store.update_account(second, margin_threshold='100')
+
+                def accepted_targets():
+                    attempted = []
+                    for job in iter(store.claim, None):
+                        if store.authorized(job['id'], job['credential_id']):
+                            attempted.append(job['target_id'])
+                            store.finish(job['id'])
+                    return attempted
+
+                self.assertTrue(store.sample(first, '900001', 'OfflineFixture', 'USD', '-55'))
+                self.assertEqual(accepted_targets(), ['common'])
+                self.assertTrue(store.sample(second, '900002', 'OfflineFixture', 'USD', '10', margin='5', margin_level='75'))
+                self.assertCountEqual(accepted_targets(), ['separate'] if scope == 'shared' else ['common', 'separate'])
+                window.nav[1].click()
+                self.assertEqual(window.history_page.table.rowCount(), 3)
+                outcomes = [window.history_page.table.item(row, 6).text() for row in range(3)]
+                self.assertEqual(sum('冷却' in outcome for outcome in outcomes), int(scope == 'shared'))
+
     @WINDOWS_DPAPI
     def test_plaintext_json_round_trip_has_no_password_prompt_keeps_qt_responsive_and_excludes_routes(self):
         source = self.window("source")
@@ -777,6 +872,8 @@ class SettingsAppTests(unittest.TestCase):
         self.assertEqual(source.settings_page.table.rowCount(), 1)
         self.save_defaults(source, "87.65", "122.5")
         expected = source.workspace.store.defaults()
+        policy = CooldownPolicy('account', 12, 72)
+        self.save_policy(source, policy)
         source.nav[0].click()
         source.overview.schedule_button.click()
         edit = source.overview.schedule_dialog
@@ -819,8 +916,9 @@ class SettingsAppTests(unittest.TestCase):
         self.assertIn("已导出 1 个", source.note.text())
         self.assertIn("明文凭据", source.note.text())
         document = json.loads(self.file.read_text(encoding="utf-8"))
-        self.assertEqual(set(document), {"format", "version", "targets", "defaults", "schedule"})
-        self.assertEqual(document['version'], 2)
+        self.assertEqual(set(document), {"format", "version", "targets", "defaults", "schedule", "cooldown_policy"})
+        self.assertEqual(document['version'], 3)
+        self.assertEqual(document['cooldown_policy'], {'scope': 'account', 'normal_minutes': 12, 'spug_minutes': 72})
         self.assertEqual(document['schedule'], {'mode': 'daily', 'start': '22:30', 'end': '06:15'})
         self.assertEqual(document["defaults"], expected)
         record, = document["targets"]
@@ -840,6 +938,8 @@ class SettingsAppTests(unittest.TestCase):
         self.assertEqual((restored["kind"], restored["name"]), ("webhook", "临时授权目标"))
         self.assertEqual(destination.workspace.vault.load(restored["id"])["url"], URL)
         page = destination.settings_page
+        self.assertEqual(destination.workspace.store.cooldown_policy(), policy)
+        self.assertEqual((page.scope_box.currentData(), page.normal_minutes_edit.text(), page.spug_minutes_edit.text()), ('account', '12', '72'))
         self.assertEqual(page.table.rowCount(), 1)
         self.assertEqual((page.threshold_edit.text(), page.margin_edit.text()),
                          (expected["threshold"], expected["margin_threshold"]))
@@ -847,6 +947,24 @@ class SettingsAppTests(unittest.TestCase):
         self.assertEqual(destination.workspace.store.history(), [])
         destination.nav[0].click()
         self.assertIn('22:30 至 次日 06:15', destination.overview.schedule_summary.text())
+
+    def test_json_v1_and_v2_keep_local_intervals_in_page_and_store(self):
+        window = self.window('policy-older-files')
+        policy = CooldownPolicy('account', 14, 63)
+        self.save_policy(window, policy)
+        base = {'format': 'MT5TradesMonitor.settings', 'targets': [], 'defaults': {'threshold': '75.00', 'margin_threshold': None}}
+        for version in (1, 2):
+            document = {**base, 'version': version}
+            if version == 2:
+                document['schedule'] = {'mode': 'all_day', 'start': '09:00', 'end': '18:00'}
+            self.file.write_text(json.dumps(document), encoding='utf-8')
+            with patch('monitor.ui._message', return_value=True):
+                self.choose(window, self.file, importing=True)
+                self.wait_transfer(window)
+            self.assertIn('导入完成', window.note.text())
+            self.assertEqual(window.workspace.store.cooldown_policy(), policy)
+            page = window.settings_page
+            self.assertEqual((page.scope_box.currentData(), page.normal_minutes_edit.text(), page.spug_minutes_edit.text()), ('account', '14', '63'))
 
     @WINDOWS_DPAPI
     def test_real_worker_imports_512_desktop_targets_without_rendering_all_rows(self):
@@ -898,6 +1016,8 @@ class SettingsAppTests(unittest.TestCase):
     @WINDOWS_DPAPI
     def test_old_cfg_retry_reselects_file_and_uses_legacy_password_only_for_that_format(self):
         window = self.window("old-cfg")
+        policy = CooldownPolicy('account', 55, 2)
+        self.save_policy(window, policy)
         filename = self.root / "旧版.MT5CFG"
         filename.write_bytes(LEGACY_211)
         with (patch("monitor.ui._message", return_value=False) as confirm,
@@ -916,4 +1036,5 @@ class SettingsAppTests(unittest.TestCase):
         restored, = window.workspace.store.targets()
         self.assertEqual((restored["kind"], restored["name"]), ("qq", "旧版测试群"))
         self.assertEqual(window.settings_page.threshold_edit.text(), "32.75")
+        self.assertEqual(window.workspace.store.cooldown_policy(), policy)
         self.assertEqual(filename.read_bytes(), LEGACY_211)

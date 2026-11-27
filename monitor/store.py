@@ -289,7 +289,7 @@ class Store:
                     self._db.execute(statement)
             self._db.execute("INSERT INTO meta VALUES('mode','live')")
         version = self._db.execute("PRAGMA user_version").fetchone()[0]
-        if version in (5, 6, 7, 8, 9, 10, 11):
+        if version in (5, 6, 7, 8, 9, 10, 11, 12):
             if 'target_keys' not in tables or not any(row['name'] == 'credential_id' for row in self._db.execute('PRAGMA table_info(targets)')):
                 raise ValueError('通知目标数据表不完整，请使用完整备份。')
             if version >= 6:
@@ -308,9 +308,14 @@ class Store:
                     raise ValueError('通知队列数据表不完整，请使用完整备份。')
             if version >= 10:
                 self._schedule_state()
-            if version == 11:
+            if version >= 11:
                 if 'manual_test_dispatches' not in tables or 'finish_manual_batch' not in triggers:
                     raise ValueError('手动测试记录数据表不完整，请使用完整备份。')
+            if version == 12:
+                if ('retry_anchor' not in {row[1] for row in self._db.execute('PRAGMA table_info(deliveries)')} or
+                        'attempt_at' not in {row[1] for row in self._db.execute('PRAGMA table_info(delivery_cooldowns)')}):
+                    raise ValueError('告警冷却记录表不完整，请使用完整备份。')
+                self.cooldown_policy()
                 return
         elif version not in (0, 2, 3, 4):
             raise ValueError("此数据文件的版本不受支持；请勿降级或覆盖原文件。")
@@ -345,8 +350,10 @@ class Store:
                 WHERE kind='spug' AND state IN ('pending','claimed')""")
             self._db.execute("""UPDATE deliveries SET state='unknown',result='投递结果未知：升级前旧 Spug 模板已在发送，不再重发'
                 WHERE kind='spug' AND state IN ('sending','sending_revoked')""")
-        cooldown.separate_manual_tests(self._db, _OPEN_DELIVERIES)
-        self._db.execute('PRAGMA user_version=11')
+        if version < 11:
+            cooldown.separate_manual_tests(self._db, _OPEN_DELIVERIES)
+        cooldown.upgrade_policy(self._db)
+        self._db.execute('PRAGMA user_version=12')
 
     def _upgrade_history(self):
         self._db.execute('UPDATE accounts SET fallback_id=NULL,fallback_rev=fallback_rev+1 WHERE fallback_id IS NOT NULL')
@@ -521,6 +528,37 @@ class Store:
             raise ValueError('需要有效的监控时段设置。')
         with self._schedule_write():
             self._sync_inside(time.time(), schedule)
+
+    def cooldown_policy(self) -> cooldown.CooldownPolicy:
+        return cooldown.configured(self._db)
+
+    def set_cooldown_policy(self, policy: cooldown.CooldownPolicy):
+        with self._schedule_write():
+            self._set_cooldown_policy(policy)
+
+    def _set_cooldown_policy(self, policy):
+        if type(policy) is not cooldown.CooldownPolicy:
+            raise ValueError('需要有效的告警冷却策略。')
+        current = self.cooldown_policy()
+        if current == policy:
+            return
+        self._db.execute("""INSERT INTO meta(key,value) VALUES('cooldown_policy',?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value""", (json.dumps(policy.as_dict(), separators=(',', ':')),))
+        if current.normal_minutes == policy.normal_minutes:
+            return
+        now = time.time()
+        window = self._sync_inside(now)
+        jobs = self._db.execute("""SELECT id,category,event_time,retry_anchor,state,result,due FROM deliveries
+            WHERE retry_anchor IS NOT NULL AND state IN ('pending','claimed')""").fetchall()
+        for job in jobs:
+            due = max(now, job['retry_anchor'] + policy.normal_minutes * 60)
+            if not self._in_job_window(job, window) or not self._in_job_window(job, window, at=due):
+                self._cancel('id=?', (job['id'],), '不再重试：下次重试将超出本监控时段')
+            elif due != job['due']:
+                state = 'pending' if due > now else job['state']
+                diagnosis = job['result'].split('；', 1)[0]
+                self._db.execute('UPDATE deliveries SET state=?,due=?,result=? WHERE id=?',
+                    (state, due, f'{diagnosis}；按新间隔 {math.ceil(due-now)} 秒后重试', job['id']))
 
     @staticmethod
     def _observed_in_window(window, observed):
@@ -734,7 +772,7 @@ class Store:
             self._db.execute('UPDATE targets SET name=? WHERE id=?', (name, target_id))
             return target_id
 
-    def import_notification_settings(self, target_rows, defaults, *, schedule=None):
+    def import_notification_settings(self, target_rows, defaults, *, schedule=None, cooldown_policy=None):
         """Append registry rows and set future defaults atomically. Never import account routes or secrets."""
         if (not isinstance(target_rows, Sequence) or isinstance(target_rows, (str, bytes, bytearray))
                 or not isinstance(defaults, Mapping) or set(defaults) != {'threshold', 'margin_threshold'}):
@@ -748,6 +786,8 @@ class Store:
             self._write_defaults(defaults['threshold'], defaults['margin_threshold'])
             if schedule is not None:
                 self._sync_inside(time.time(), schedule)
+            if cooldown_policy is not None:
+                self._set_cooldown_policy(cooldown_policy)
 
     def _destinations(self, account_id):
         return self._db.execute("""SELECT t.id,t.kind,t.name FROM targets AS t JOIN routes AS r
@@ -759,9 +799,10 @@ class Store:
         kind = target["kind"] if target is not None else None
         title = SPUG_TITLES[category] if kind == 'spug_xsend' else None
         if target is not None and state == 'pending' and not cooldown.manual(category):
-            previous = cooldown.window(self._db, kind, target_id, account['id'] if account else None, category)
+            policy = self.cooldown_policy()
+            previous = cooldown.window(self._db, kind, target_id, account['id'] if account else None, category, policy)
             if previous is not None and timestamp < previous['until']:
-                state, result = 'suppressed', cooldown.reason(kind)
+                state, result = 'suppressed', cooldown.reason(kind, policy)
         channel = CHANNEL[kind] + " · " + target["name"] if target is not None else "本机记录"
         self._db.execute("""INSERT INTO deliveries(event_time,account_id,account,category,reason,actual,
             threshold,target_id,kind,channel,text,state,result,due,event_id,title)
@@ -1049,8 +1090,9 @@ class Store:
                 result = {key: job[key] for key in ('id', 'target_id', 'kind', 'text')}
                 if job['account_id'] is not None and result['text'].startswith('账户备注：'):
                     result['text'] = result['text'].partition('\n')[2]
-                self._db.execute("UPDATE deliveries SET state='claimed',result='准备发送',text=? WHERE id=?",
-                                 (result['text'], job['id']))
+                preparing = (job['result'].split('；', 1)[0] + '；准备重试') if job['retry_anchor'] is not None else '准备发送'
+                self._db.execute("UPDATE deliveries SET state='claimed',result=?,text=? WHERE id=?",
+                                 (preparing, result['text'], job['id']))
                 if cooldown.manual(job['category']):
                     result['manual_test'] = True
                 if job['kind'] == 'spug_xsend':
@@ -1061,8 +1103,8 @@ class Store:
     def unresolved_cooldown_targets(self, now=None) -> list[dict]:
         return [dict(row) for row in self._db.execute('''SELECT t.id,t.name,t.kind,COALESCE(t.credential_id,t.id) AS credential_id
             FROM targets AS t WHERE t.active=1 AND t.kind!='spug' AND EXISTS (SELECT 1 FROM delivery_cooldowns AS c
-            WHERE c.route_key='id:'||t.id AND c.until>?) AND NOT EXISTS (SELECT 1 FROM delivery_destination_keys AS d
-            WHERE d.target_id=t.id) ORDER BY t.id''', (_stamp(now),))]
+            WHERE c.route_key='id:'||t.id AND c.attempt_at>?) AND NOT EXISTS (SELECT 1 FROM delivery_destination_keys AS d
+            WHERE d.target_id=t.id) ORDER BY t.id''', (_stamp(now) - cooldown.MAX_MINUTES * 60,))]
 
     def bind_cooldown_destination(self, target_id, expected_credential_id, digest) -> bool:
         with self._write():
@@ -1075,22 +1117,23 @@ class Store:
     def _cooling(self, job, now, window):
         if cooldown.manual(job['category']):
             return False
-        previous = cooldown.window(self._db, job['kind'], job['target_id'], job['account_id'], job['category'])
-        if previous is None:
+        policy = self.cooldown_policy()
+        previous = cooldown.window(self._db, job['kind'], job['target_id'], job['account_id'], job['category'], policy)
+        until = None if job['retry_anchor'] is None else job['retry_anchor'] + policy.minutes(job['kind']) * 60
+        if previous is not None:
+            if job['attempts'] and previous['owner'] == job['id']:
+                until = previous['until'] if until is None else max(until, previous['until'])
+            elif job['event_time'] < previous['until'] or now < previous['until']:
+                self._db.execute("UPDATE deliveries SET state='suppressed',result=? WHERE id=?",
+                                 (cooldown.reason(job['kind'], policy), job['id']))
+                return True
+        if until is None or now >= until:
             return False
-        until = previous['until']
-        if job['attempts'] and previous['owner'] == job['id']:
-            if now >= until:
-                return False
-            if self._in_job_window(job, window, at=until):
-                self._db.execute("UPDATE deliveries SET state='pending',due=?,result='文字通知冷却中，等待本条失败投递重试' WHERE id=?",
-                                 (until, job['id']))
-            else:
-                self._cancel('id=?', (job['id'],), '不再重试：下次重试将超出本监控时段')
-        elif job['event_time'] < until or now < until:
-            self._db.execute("UPDATE deliveries SET state='suppressed',result=? WHERE id=?", (cooldown.reason(job['kind']), job['id']))
+        if self._in_job_window(job, window, at=until):
+            self._db.execute("UPDATE deliveries SET state='pending',due=?,result='文字通知冷却中，等待本条失败投递重试' WHERE id=?",
+                             (until, job['id']))
         else:
-            return False
+            self._cancel('id=?', (job['id'],), '不再重试：下次重试将超出本监控时段')
         return True
 
     def preflight_qq(self, job_id, expected_credential_id=None, *, now=None, destination_key=None) -> bool:
@@ -1141,7 +1184,9 @@ class Store:
                 return True
             if not manual:
                 cooldown.reserve(self._db, job, timestamp)
-            self._db.execute("UPDATE deliveries SET state='sending',result='发送中',attempts=attempts+1 WHERE id=?", (job_id,))
+            anchor = timestamp if not manual and job['kind'] in ('smtp','webhook','feishu') else None
+            self._db.execute("UPDATE deliveries SET state='sending',result='发送中',attempts=attempts+1,retry_anchor=? WHERE id=?",
+                             (anchor, job_id))
             return True
 
     def _finish_qq(self, job, error, attempts):
@@ -1174,7 +1219,7 @@ class Store:
                 self._db.execute('UPDATE deliveries SET state=?,result=?,attempts=? WHERE id=?',
                                  (state, result, attempts, job_id))
                 return
-            due = timestamp
+            due, anchor = timestamp, None
             if error is None:
                 state, result = "sent", f"渠道已接受（第 {attempts} 次尝试）"
             else:
@@ -1189,11 +1234,8 @@ class Store:
                     if cooldown.manual(job['category']):
                         due = timestamp + TEST_RETRY_SECONDS
                     else:
-                        previous = cooldown.window(self._db, job['kind'], job['target_id'], job['account_id'], job['category'])
-                        if job['state'] == 'sending' and previous is not None and previous['owner'] == job['id']:
-                            due = max(timestamp, previous['until'])
-                        else:
-                            due = timestamp + cooldown.TEXT_SECONDS
+                        anchor = job['retry_anchor'] if job['state'] == 'sending' and job['retry_anchor'] is not None else timestamp
+                        due = max(timestamp, anchor + self.cooldown_policy().minutes(job['kind']) * 60)
                     if not self._in_job_window(job, window, at=due):
                         state, result = 'cancelled', '不再重试：下次重试将超出本监控时段；' + diagnostic
                     else:
@@ -1201,5 +1243,5 @@ class Store:
                         state, result = "pending", f"第 {attempts} 次失败：{diagnostic}；{delay} 秒后重试"
                 else:
                     state, result = "failed", f"失败（已尝试 {attempts} 次）：{diagnostic}"
-            self._db.execute("UPDATE deliveries SET state=?,result=?,attempts=?,due=? WHERE id=?",
-                             (state, result, attempts, due, job_id))
+            self._db.execute("UPDATE deliveries SET state=?,result=?,attempts=?,due=?,retry_anchor=? WHERE id=?",
+                             (state, result, attempts, due, anchor if state == 'pending' else None, job_id))

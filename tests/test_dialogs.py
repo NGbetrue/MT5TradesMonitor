@@ -1,14 +1,17 @@
 import os
+import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QWidget
 
 from monitor.dialogs import RoutingDialog, TargetDialog
 from monitor.notify import validate
+from monitor.spug import SpugError
 
 
 _URL = "https://receiver.invalid/notice?token=edit-fixture-url"
@@ -46,6 +49,97 @@ class DialogTests(unittest.TestCase):
     def edit(self, kind, config):
         existing = {"name": "旧备注", "kind": kind, "id": "target-for-edit", "config": config}
         return TargetDialog(self.host, kind, self.saved, existing=existing)
+
+    def wait_until(self, predicate):
+        deadline = time.monotonic() + 3
+        while not predicate() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.005)
+        self.assertTrue(predicate(), '等待 Qt 回调超时')
+
+    def forbid_notify(self):
+        for name in ('monitor.spug._post', 'monitor.notify.send', 'socket.socket.connect', 'socket.socket.connect_ex'):
+            guard = self.enterContext(patch(name, side_effect=AssertionError('不得外发或付费测试')))
+            self.addCleanup(guard.assert_not_called)
+
+    def test_certificate_check_accepts_empty_form_and_returns_without_blocking_or_pushing(self):
+        self.forbid_notify()
+        main_thread = threading.get_ident()
+        started, release, heartbeat = threading.Event(), threading.Event(), threading.Event()
+        dialog = TargetDialog(self.host, 'spug_xsend', self.saved)
+        dialog.show()
+        worker_threads = []
+
+        def handshake():
+            worker_threads.append(threading.get_ident())
+            started.set()
+            return '证书链验证通过。' if release.wait(3) else '测试超时'
+
+        with patch('monitor.spug.check_tls', side_effect=handshake) as check:
+            try:
+                self.assertEqual(dialog.tls_check_button.text(), '检查证书（不发通知）')
+                self.assertEqual((dialog.name_edit.text(), dialog.fields['token'].text()), ('', ''))
+                QTimer.singleShot(0, heartbeat.set)
+                dialog.tls_check_button.click()
+                self.wait_until(lambda: started.is_set() and heartbeat.is_set())
+                self.assertNotEqual(worker_threads, [main_thread])
+                self.assertFalse(dialog.tls_check_button.isEnabled())
+                dialog.tls_check_button.click()
+                dialog.fields['token'].setText(_SPUG_KEY)
+                dialog.name_edit.setText('未保存的值班目标')
+                self.assertTrue(dialog.save_button.isEnabled())
+            finally:
+                release.set()
+            self.wait_until(dialog.tls_check_button.isEnabled)
+            check.assert_called_once_with()
+        self.assertEqual(dialog.tls_status.text(), '证书链验证通过。')
+        self.assertEqual(dialog.fields['token'].text(), _SPUG_KEY)
+        self.assertEqual(dialog.name_edit.text(), '未保存的值班目标')
+        self.saved.assert_not_called()
+
+    def test_certificate_check_shows_safe_error_retries_and_does_not_exist_for_other_channels(self):
+        self.forbid_notify()
+        dialog = self.edit('spug_xsend', {'token': _SPUG_KEY, 'channels': ['mail']})
+        with patch('monitor.spug.check_tls', side_effect=[SpugError('证书链验证失败，请核对 VPS 时间。'),
+                                                       OSError('must-not-display'), '证书检查成功。']) as check:
+            for expected in ('证书链验证失败，请核对 VPS 时间。', '未能完成证书检查，请稍后重试。', '证书检查成功。'):
+                dialog.tls_check_button.click()
+                self.wait_until(dialog.tls_check_button.isEnabled)
+                self.assertEqual(dialog.tls_status.text(), expected)
+                self.assertNotIn(_SPUG_KEY, dialog.tls_status.text())
+            self.assertEqual([call.args for call in check.call_args_list], [(), (), ()])
+        self.assertEqual([key for key, box in dialog.channel_checks.items() if box.isChecked()], ['mail'])
+        self.assertEqual(dialog.fields['token'].text(), _SPUG_KEY)
+        for kind in ('qq', 'smtp', 'webhook'):
+            self.assertFalse(hasattr(TargetDialog(self.host, kind, self.saved), 'tls_check_button'))
+        self.saved.assert_not_called()
+
+    def test_close_and_delete_dialog_during_certificate_check_allows_reopen_without_second_handshake(self):
+        self.forbid_notify()
+        first = self.edit('spug_xsend', {'token': _SPUG_KEY, 'channels': ['voice']})
+        first.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        first.show()
+        started, release = threading.Event(), threading.Event()
+
+        def handshake():
+            started.set()
+            return '验证完成。' if release.wait(3) else '测试超时'
+
+        with patch('monitor.spug.check_tls', side_effect=handshake) as check:
+            try:
+                first.tls_check_button.click()
+                self.wait_until(started.is_set)
+                first.close()
+                QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                second = TargetDialog(self.host, 'spug_xsend', self.saved)
+                second.tls_check_button.click()
+                self.assertFalse(second.tls_check_button.isEnabled())
+            finally:
+                release.set()
+            self.wait_until(second.tls_check_button.isEnabled)
+            self.assertEqual(second.tls_status.text(), '验证完成。')
+            check.assert_called_once_with()
+        self.saved.assert_not_called()
 
     def test_three_new_forms_share_compact_title_actions_and_collapsed_help(self):
         for kind, title in (("webhook", "新增 Webhook"), ("smtp", "新增邮箱"), ("qq", "新增 QQ 官方机器人")):
@@ -90,7 +184,7 @@ class DialogTests(unittest.TestCase):
         visible = ' '.join(label.text() for label in dialog.findChildren(QLabel) if not label.isHidden())
         self.assertIn('付费渠道', visible)
         self.assertIn('每次确认都可能计费', visible)
-        self.assertIn('同一凭证的自动告警间隔 30 分钟', visible)
+        self.assertIn('同一凭证的自动告警间隔默认 30 分钟', visible)
         self.assertIn('手动测试不受此限', visible)
         self.assertTrue(dialog.help_text.isHidden())
         dialog.help_button.click()
@@ -495,6 +589,6 @@ class DialogTests(unittest.TestCase):
         dialog.choices.item(0).setCheckState(Qt.CheckState.Checked)
         dialog.help_button.click()
         self.assertFalse(dialog.help_text.isHidden())
-        for scope in ('同一目标、同一账户的同类事件', '5 分钟', '同一凭证', '30 分钟', '冷却中的自动告警', '手动测试不受此限，也不占用冷却'):
+        for scope in ('同一实际收件目标', '默认所有账号共用', '不区分告警类型', '5 分钟', '同一凭证', '30 分钟', '冷却中的自动告警', '手动测试不受此限，也不占用冷却'):
             self.assertIn(scope, dialog.help_text.text())
         self.assertEqual(dialog._selected(), ['g'])

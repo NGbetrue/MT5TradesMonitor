@@ -6,11 +6,12 @@ import os
 from pathlib import Path
 import sqlite3
 import ssl
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from monitor import notify, spug
+from monitor import notify, spug, spug_tls
 from monitor.store import Store
 
 
@@ -175,6 +176,90 @@ class SpugTests(unittest.TestCase):
             self.connection.request.assert_called_once()
             self.connection.close.assert_called_once()
             method.side_effect = None
+
+    def test_tls_check_only_connects_to_verified_fixed_host_and_never_touches_http_or_credentials(self):
+        with (patch.object(notify.Vault, 'load') as vault,
+              patch.object(spug, 'validate_xsend') as validator,
+              patch.object(spug, 'send_xsend') as sender):
+            message = spug.check_tls()
+        self.assertIn('已验证 push.spug.cc', message)
+        self.assertIn('未发送通知', message)
+        self.assertEqual(self.https.call_args.args, ('push.spug.cc',))
+        context = self.https.call_args.kwargs['context']
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertEqual([method[0] for method in self.connection.method_calls], ['connect', 'close'])
+        for guarded in (vault, validator, sender):
+            guarded.assert_not_called()
+
+    def test_missing_windows_verifier_never_falls_back_or_exposes_an_import_error(self):
+        with (patch.object(spug_tls.sys, 'platform', 'win32'), patch.dict(sys.modules, {'truststore': None}),
+              patch.object(ssl, 'create_default_context') as fallback):
+            with self.assertRaisesRegex(spug.SpugError, '安全连接组件不可用') as caught:
+                spug.check_tls()
+            self.assertNotIn('sys.modules', str(caught.exception))
+            self.assertEqual(self.send(['voice']).groups, (spug.XSendGroup('voice', 'failed', 'tls_backend'),))
+            fallback.assert_not_called()
+            self.https.assert_not_called()
+
+    def test_nonwindows_retains_stdlib_verified_tls_without_loading_truststore(self):
+        with (patch.object(spug_tls.sys, 'platform', 'linux'), patch.dict(sys.modules, {'truststore': None}),
+              patch.object(ssl, 'create_default_context', wraps=ssl.create_default_context) as standard):
+            context = spug_tls.create_context()
+        standard.assert_called_once_with()
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertGreaterEqual(context.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+    def test_windows_hresult_and_openssl_failures_are_sanitized_for_both_selfcheck_and_real_posts(self):
+        diagnostic = '\n'.join((TOKEN, URL, PRIVATE, 'CN=sensitive-certificate'))
+        for code, reason in ((0x800B0101, 'tls_time'), (9, 'tls_time'), (10, 'tls_time'),
+                             (-2146762481, 'tls_host'), (62, 'tls_host'), (0x800B0109, 'tls_chain'),
+                             (0x800B010A, 'tls_chain'), (20, 'tls_chain'), (0x800B010C, 'tls_revoked'),
+                             (23, 'tls_revoked'), (0x80092013, 'tls_revocation'), (999999, 'tls')):
+            with self.subTest(code=code):
+                self.https.reset_mock()
+                error = ssl.SSLCertVerificationError(diagnostic)
+                error.verify_code, error.verify_message = code, diagnostic
+                self.connection.connect.side_effect = error
+                with self.assertRaises(spug.SpugError) as caught:
+                    spug.check_tls()
+                self.assertEqual(str(caught.exception), 'Spug：' + spug.GROUP_REASONS[reason] + '。')
+                self.assertEqual(self.send(['app']).groups, (spug.XSendGroup('text', 'failed', reason),))
+                self.assertEqual(self.connection.close.call_count, 2)
+                self.connection.request.assert_not_called()
+                self.connection.getresponse.assert_not_called()
+
+    def test_cryptapi_errors_and_noncertificate_handshake_have_fixed_local_diagnostics(self):
+        native = OSError(PRIVATE)
+        native.winerror = 0x800B010C
+        for error, reason in ((native, 'tls_revoked'), (ssl.SSLError(PRIVATE), 'tls_handshake'),
+                              (ValueError(PRIVATE + URL), 'tls_handshake'), (TimeoutError(PRIVATE), 'connect')):
+            self.connection.connect.side_effect = error
+            with self.assertRaises(spug.SpugError) as caught:
+                spug.check_tls()
+            self.assertIn(spug.GROUP_REASONS[reason], str(caught.exception))
+            self.assertNotIn(PRIVATE, str(caught.exception))
+            self.connection.request.assert_not_called()
+
+    def test_two_failed_tls_groups_do_not_send_or_redial_and_store_only_safe_reasons(self):
+        dispatcher, store, _, job = self.real_queue()
+        error = ssl.SSLCertVerificationError(PRIVATE + URL)
+        error.verify_code = 0x800B0109
+        self.connection.connect.side_effect = error
+        job_id, receipt = dispatcher._deliver(store, job)
+        self.assertEqual(receipt.groups, tuple(spug.XSendGroup(group, 'failed', 'tls_chain') for group in ('text', 'voice')))
+        store.finish(job_id, receipt)
+        result = store.history()[0]['result']
+        self.assertIn('证书链', result)
+        self.assertIn('未自动重试', result)
+        self.assertNotIn('已受理', result)
+        self.assertNotIn(PRIVATE, result)
+        self.assertNotIn(TOKEN, result)
+        self.assertIsNone(store.claim(10**12))
+        self.assertEqual(self.connection.connect.call_count, 2)
+        self.connection.request.assert_not_called()
 
     def test_existing_store_legacy_job_even_if_forced_into_dispatcher_never_reads_or_posts(self):
         vault = Mock(spec=notify.Vault)

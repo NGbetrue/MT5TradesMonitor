@@ -41,7 +41,7 @@ class TargetEditTests(unittest.TestCase):
                 ALTER TABLE accounts DROP COLUMN pnl_usd; ALTER TABLE targets DROP COLUMN credential_id;
                 DROP TABLE target_keys; PRAGMA user_version=4;''')
         self.store = Store(self.path)
-        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 11)
+        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 12)
         self.assertEqual((self.store.targets(), self.store.accounts(), self.store.history()), (targets, accounts, history))
         self.assertEqual(self.store.defaults(), {'threshold': '75.00', 'margin_threshold': '400.00'})
         self.assertEqual(self.store.target_details('group'), dict(id='group', kind='qq', name='旧群', credential_id='group'))

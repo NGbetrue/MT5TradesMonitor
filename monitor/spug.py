@@ -9,6 +9,8 @@ import re
 import ssl
 from urllib.parse import unquote_to_bytes, urlsplit
 
+from . import spug_tls
+
 
 class SpugError(ValueError):
     """可展示的本地诊断，不包含凭据、请求正文或服务端原文。"""
@@ -17,7 +19,7 @@ class SpugError(ValueError):
 CHANNELS = ('wx_mp', 'voice', 'mail', 'app')
 TITLES = {'loss': '浮亏告警', 'margin': '保证金告警', 'outage': '数据中断', 'test': '通知测试', 'config_test': '通知测试'}
 GROUP_REASONS = {
-    'tls': 'TLS 证书验证失败', 'connect': '未能连接平台', 'credentials': '凭据或渠道未获授权',
+    **spug_tls.REASONS, 'connect': '未能连接平台，请检查网络和 DNS', 'credentials': '凭据或渠道未获授权',
     'ip': '请检查 VPS 出口 IP 白名单', 'balance': '请检查 Spug 余额或套餐额度', 'binding': '请检查此通道的绑定和启用状态',
     'rate': '平台限频', 'rejected': '平台拒绝本次请求，请检查 IP 白名单、通道权限和余额', 'redirect': '已拒绝重定向',
     'reply': '平台未返回可确认回执', 'interrupted': '请求后连接中断',
@@ -146,28 +148,52 @@ def _read_group(response, token, group):
     return XSendGroup(group, 'accepted', request_id=request_id)
 
 
-def _post(token, group, payload):
-    body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+class _ConnectFailure(SpugError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__('Spug：' + GROUP_REASONS[reason] + '。')
+
+
+@contextlib.contextmanager
+def _verified_connection():
     connection = None
     try:
         try:
-            context = ssl.create_default_context()
-            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context = spug_tls.create_context()
+        except spug_tls.ContextUnavailable:
+            raise _ConnectFailure('tls_backend') from None
+        try:
             connection = http.client.HTTPSConnection(_HOST, timeout=_TIMEOUT, context=context)
             connection.connect()
-        except ssl.SSLCertVerificationError:
-            return XSendGroup(group, 'failed', 'tls')
-        except (OSError, http.client.HTTPException):
-            return XSendGroup(group, 'failed', 'connect')
-        try:
-            connection.request('POST', '/xsend/' + token, body=body, headers={'Content-Type': 'application/json; charset=utf-8'})
-            return _read_group(connection.getresponse(), token, group)
-        except (OSError, http.client.HTTPException):
-            return XSendGroup(group, 'unknown', 'interrupted')
+        except (OSError, http.client.HTTPException) as error:
+            reason = spug_tls.verification_reason(error)
+            raise _ConnectFailure(reason or ('tls_handshake' if isinstance(error, ssl.SSLError) else 'connect')) from None
+        except (ValueError, RuntimeError, AttributeError):
+            raise _ConnectFailure('tls_handshake') from None
+        yield connection
     finally:
         if connection is not None:
             with contextlib.suppress(OSError, http.client.HTTPException):
                 connection.close()
+
+
+def check_tls() -> str:
+    """手动自检：只完成固定域名的 TLS 握手，不读取凭据或发送 HTTP。"""
+    with _verified_connection():
+        return '已验证 push.spug.cc 的 TLS 证书和域名；未读取凭据、未发送通知。'
+
+
+def _post(token, group, payload):
+    body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    try:
+        with _verified_connection() as connection:
+            try:
+                connection.request('POST', '/xsend/' + token, body=body, headers={'Content-Type': 'application/json; charset=utf-8'})
+                return _read_group(connection.getresponse(), token, group)
+            except (OSError, http.client.HTTPException):
+                return XSendGroup(group, 'unknown', 'interrupted')
+    except _ConnectFailure as error:
+        return XSendGroup(group, 'failed', error.reason)
 
 
 def send_xsend(config, title, text, *, gate=None):

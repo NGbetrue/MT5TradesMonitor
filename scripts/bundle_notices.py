@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 STATIC = ('GPL-3.0-only.txt', 'LGPL-3.0-only.txt', 'Qt-attributions-6.8.3.txt', 'README.txt')
-WHEELS = ('MetaTrader5', 'numpy', 'cryptography', 'cffi', 'pycparser', 'PyInstaller')
+WHEELS = ('MetaTrader5', 'numpy', 'cryptography', 'truststore', 'cffi', 'pycparser', 'PyInstaller')
 
 
 def collect(destination):

@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from monitor import transfer
+from monitor.cooldown import CooldownPolicy
 from monitor.notify import DeliveryError, Vault
 from monitor.schedule import MonitorSchedule
 from monitor.store import Store
@@ -67,7 +68,7 @@ class TransferTests(unittest.TestCase):
     def snapshot(self):
         vault = self.destination_vault
         return (self.destination.defaults(), self.destination.targets(), self.destination.accounts(), self.destination.schedule(),
-                self.destination.history(), {path.name: path.read_bytes() for path in vault.folder.glob('*')})
+                self.destination.cooldown_policy(), self.destination.history(), {path.name: path.read_bytes() for path in vault.folder.glob('*')})
 
     @ONLY_WINDOWS
     def test_real_dpapi_round_trip_all_channels_and_defaults_no_accounts_routes_or_history(self):
@@ -80,6 +81,7 @@ class TransferTests(unittest.TestCase):
         self.add('retired', '已撤权的目标', 'smtp', SMTP)
         self.source.remove_target('retired')
         self.source.set_defaults(**DEFAULTS)
+        self.source.set_cooldown_policy(CooldownPolicy('account', 9, 61))
         alias, login, server = '只存在于源账户', '812348901234', 'Synthetic-Broker-Private'
         key = self.source.add_account(alias, r'C:\Fake-Private\terminal64.exe', login, server, '999.95')
         self.source.update_account(key, target_ids=['qq', 'custom', 'mail', 'direct'])
@@ -96,8 +98,9 @@ class TransferTests(unittest.TestCase):
         self.assertTrue(plain.startswith(b'{\n  "format":'))
         self.assertTrue(plain.endswith(b'\n'))
         document = json.loads(plain.decode('utf-8'))
-        self.assertEqual(set(document), {'format', 'version', 'defaults', 'targets', 'schedule'})
-        self.assertEqual({key: document[key] for key in HEADER}, {**HEADER, 'version': 2})
+        self.assertEqual(set(document), {'format', 'version', 'defaults', 'targets', 'schedule', 'cooldown_policy'})
+        self.assertEqual({key: document[key] for key in HEADER}, {**HEADER, 'version': 3})
+        self.assertEqual(document['cooldown_policy'], {'scope': 'account', 'normal_minutes': 9, 'spug_minutes': 61})
         self.assertEqual(document['schedule'], {'mode': 'all_day', 'start': '09:00', 'end': '18:00'})
         self.assertEqual(document['defaults'], DEFAULTS)
         self.assertEqual(next(row['config'] for row in document['targets'] if row['kind'] == 'spug_xsend'), SPUG)
@@ -107,6 +110,7 @@ class TransferTests(unittest.TestCase):
 
         self.assertEqual(self.import_file(), transfer.ImportResult(len(configs), 0, 0))
         self.assertEqual(self.destination.defaults(), DEFAULTS)
+        self.assertEqual(self.destination.cooldown_policy(), CooldownPolicy('account', 9, 61))
         self.assertEqual((self.destination.accounts(), self.destination.history(), self.destination.claim()), ([], [], None))
         imported = {row['name']: row for row in self.destination.targets()}
         self.assertEqual(set(imported), {name for _, name, _, _ in configs})
@@ -137,6 +141,7 @@ class TransferTests(unittest.TestCase):
     def test_imports_checked_in_ciphertext_generated_by_released_v211_into_new_dpapi(self):
         existing = MonitorSchedule('daily', '22:00', '06:00')
         self.destination.set_schedule(existing)
+        self.destination.set_cooldown_policy(CooldownPolicy('account', 2, 3))
         self.file = self.root / '旧群.MT5CFG'
         self.file.write_bytes(LEGACY_211)
         self.assertEqual(self.import_file(PASSPHRASE), transfer.ImportResult(1, 0, 0))
@@ -147,23 +152,51 @@ class TransferTests(unittest.TestCase):
         self.assertEqual((self.destination.accounts(), self.destination.history()), ([], []))
         self.assertEqual(self.file.read_bytes(), LEGACY_211)
         self.assertEqual(self.destination.schedule(), existing)
+        self.assertEqual(self.destination.cooldown_policy(), CooldownPolicy('account', 2, 3))
 
-    def test_schedule_v2_round_trip_then_v1_leaves_it_alone_and_v2_can_restore_all_day(self):
+    def test_new_config_imports_both_policies_while_v1_and_v2_preserve_local_intervals(self):
         night = MonitorSchedule('daily', '22:00', '06:00')
         self.source.set_schedule(night)
+        policy = CooldownPolicy('account', 12, 120)
+        self.source.set_cooldown_policy(policy)
         self.export()
         document = json.loads(self.file.read_bytes())
         self.assertEqual(document['schedule'], {'mode': 'daily', 'start': '22:00', 'end': '06:00'})
         self.assertEqual(self.import_file(), transfer.ImportResult(0, 0, 0))
         self.assertEqual(self.destination.schedule(), night)
+        self.assertEqual(self.destination.cooldown_policy(), policy)
         self.file.write_text(json.dumps({**HEADER, 'defaults': DEFAULTS, 'targets': []}), encoding='utf8')
         self.import_file()
         self.assertEqual(self.destination.schedule(), night)
         self.assertEqual(self.destination.defaults(), DEFAULTS)
-        self.source.set_schedule(MonitorSchedule())
-        self.export()
+        self.assertEqual(self.destination.cooldown_policy(), policy)
+        self.file.write_text(json.dumps({**HEADER, 'version': 2, 'targets': [], 'defaults': DEFAULTS,
+                             'schedule': {'mode': 'all_day', 'start': '09:00', 'end': '18:00'}}), encoding='utf8')
         self.import_file()
         self.assertEqual(self.destination.schedule(), MonitorSchedule())
+        self.assertEqual(self.destination.cooldown_policy(), policy)
+
+    def test_invalid_v3_intervals_are_rejected_before_updating_targets_or_settings(self):
+        self.destination.set_cooldown_policy(CooldownPolicy('account', 7, 60))
+        original = self.snapshot()
+        policy = CooldownPolicy().as_dict()
+        document = {**HEADER, 'version': 3, 'schedule': {'mode': 'daily', 'start': '07:00', 'end': '09:00'},
+                    'targets': [{'name': '不应写入', 'kind': 'qq', 'config': QQ}], 'defaults': DEFAULTS}
+        for invalid in (None, {}, [], {**policy, 'scope': 'global'}, {**policy, 'spug_minutes': 1441},
+                        {**policy, 'normal_minutes': 0}, {**policy, 'spug_minutes': '30'},
+                        {**policy, 'normal_minutes': True}, {**policy, 'normal_minutes': 1.5}, {**policy, 'extra': 1}):
+            with self.subTest(invalid=invalid):
+                self.file.write_text(json.dumps({**document, 'cooldown_policy': invalid}), encoding='utf8')
+                with self.assertRaisesRegex(transfer.TransferError, '告警间隔'):
+                    self.import_file()
+                self.assertEqual(self.snapshot(), original)
+
+    def test_export_detects_interval_edits_without_replacing_existing_file(self):
+        self.file.write_bytes(b'previous')
+        policies = [CooldownPolicy(), CooldownPolicy('account', 7, 60)]
+        with patch.object(self.source, 'cooldown_policy', side_effect=policies), self.assertRaisesRegex(transfer.TransferError, '告警间隔'):
+            self.export()
+        self.assertEqual(self.file.read_bytes(), b'previous')
 
     def test_invalid_v2_schedule_is_rejected_without_partial_updates(self):
         original = self.snapshot()
@@ -409,10 +442,11 @@ class TransferTests(unittest.TestCase):
         self.add('existing', '原群', 'qq', QQ, destination=True)
         self.source.set_defaults(**DEFAULTS)
         self.source.set_schedule(MonitorSchedule('daily', '20:15', '03:00'))
+        self.source.set_cooldown_policy(CooldownPolicy('account', 10, 45))
         self.export()
         old = self.snapshot()
         self.destination._db.execute("""CREATE TRIGGER fail_transfer BEFORE INSERT ON meta
-            WHEN NEW.key='default_margin_threshold' BEGIN SELECT RAISE(ABORT, 'synthetic SQL write failure'); END""")
+            WHEN NEW.key='cooldown_policy' BEGIN SELECT RAISE(ABORT, 'synthetic SQL write failure'); END""")
         with patch.object(self.destination_vault, 'create', wraps=self.destination_vault.create) as create:
             with self.assertRaises(sqlite3.IntegrityError):
                 self.import_file()
@@ -420,6 +454,7 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), old)
         self.destination._db.execute('DROP TRIGGER fail_transfer')
         self.assertEqual(self.import_file(), transfer.ImportResult(2, 0, 0))
+        self.assertEqual(self.destination.cooldown_policy(), CooldownPolicy('account', 10, 45))
 
 
 if __name__ == '__main__':

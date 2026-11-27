@@ -6,11 +6,12 @@ from html import escape
 from PySide6.QtCore import QEvent, QSignalBlocker, Qt
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from . import windows
+from .cooldown import CooldownPolicy
 from .presentation import format_percent
 from .store import normalize_margin_threshold, normalize_threshold
 
@@ -251,13 +252,15 @@ class SettingsPage(QWidget):
     CHANNELS = {"webhook": "Webhook", "feishu": "飞书（已有）", "smtp": "SMTP 邮件", "qq": "QQ 官方机器人",
                 "spug_xsend": "Spug 直发", "spug": "Spug 旧模板已停用"}
 
-    def __init__(self, parent, on_add, on_test, on_remove, *, on_edit=None, on_defaults=None, on_export=None, on_import=None):
+    def __init__(self, parent, on_add, on_test, on_remove, *, on_edit=None, on_defaults=None, on_cooldown=None, on_export=None, on_import=None):
         super().__init__(parent)
         self._on_add = on_add
         self._on_edit = on_edit
         self._on_test = on_test
         self._on_remove = on_remove
         self._on_defaults = on_defaults
+        self._on_cooldown = on_cooldown
+        self._policy = None
         self._transfer_actions = on_export, on_import
         self._defaults = None
         self._targets = None
@@ -359,6 +362,39 @@ class SettingsPage(QWidget):
         defaults_body.addLayout(buttons)
         general_layout.addWidget(defaults_frame)
 
+        interval_frame, interval_body = _panel()
+        interval_body.addWidget(_label('自动告警间隔', bold=True))
+        interval_body.addWidget(_label('同一收件目标按间隔发送，不区分告警类型。不同目标互不影响；手动测试不限。', hint=True, wrap=True))
+        interval_form = QFormLayout()
+        self.scope_box = QComboBox()
+        self.scope_box.setAccessibleName('自动告警间隔的账号范围')
+        self.scope_box.addItem('所有账号共用（默认）', 'shared')
+        self.scope_box.addItem('每个账号独立', 'account')
+        self.scope_box.setToolTip('共用：不同账号发往同一收件目标时共用间隔；独立：每个账号分别计时。Spug 按实际凭证识别。')
+        interval_form.addRow('计时范围', self.scope_box)
+        self.normal_minutes_edit, self.spug_minutes_edit = QLineEdit(), QLineEdit()
+        for field, name in ((self.normal_minutes_edit, '普通渠道'), (self.spug_minutes_edit, 'Spug 直发')):
+            field.setAccessibleName(name + '的自动告警间隔（分钟）')
+            field.setMaxLength(32)
+            field.setPlaceholderText('1–1440 整分钟')
+            interval_form.addRow(name + '（分钟）', field)
+        interval_body.addLayout(interval_form)
+        self.cooldown_note = _label('', hint=True, wrap=True)
+        self.cooldown_note.hide()
+        interval_body.addWidget(self.cooldown_note)
+        interval_buttons = QHBoxLayout()
+        self.save_cooldown_button = QPushButton('保存告警间隔')
+        self.save_cooldown_button.setObjectName('primary')
+        self.save_cooldown_button.setEnabled(on_cooldown is not None)
+        self.save_cooldown_button.clicked.connect(self._save_policy)
+        interval_buttons.addWidget(self.save_cooldown_button)
+        self.restore_cooldown_button = QPushButton('撤销间隔修改')
+        self.restore_cooldown_button.clicked.connect(self._restore_policy)
+        interval_buttons.addWidget(self.restore_cooldown_button)
+        interval_buttons.addStretch()
+        interval_body.addLayout(interval_buttons)
+        general_layout.addWidget(interval_frame)
+
         transfer_frame, transfer_body = _panel()
         transfer_body.addWidget(_label("配置文件", bold=True))
         warning = _label("导出文件包含明文凭据，请妥善保管。", wrap=True)
@@ -374,11 +410,14 @@ class SettingsPage(QWidget):
             transfer_row.addWidget(button)
         transfer_row.addStretch()
         transfer_body.addLayout(transfer_row)
-        self.transfer_note = _label("请先保存默认阈值或撤销修改，再导出或导入配置。", hint=True, wrap=True)
+        self.transfer_note = _label("请先保存或撤销未保存的阈值、告警间隔，再导出或导入配置。", hint=True, wrap=True)
         self.transfer_note.hide()
         transfer_body.addWidget(self.transfer_note)
         self.threshold_edit.textChanged.connect(self._update_transfer_actions)
         self.margin_edit.textChanged.connect(self._update_transfer_actions)
+        self.scope_box.currentIndexChanged.connect(self._update_transfer_actions)
+        self.normal_minutes_edit.textChanged.connect(self._update_transfer_actions)
+        self.spug_minutes_edit.textChanged.connect(self._update_transfer_actions)
         general_layout.addWidget(transfer_frame)
 
         startup_frame, startup_body = _panel()
@@ -397,7 +436,7 @@ class SettingsPage(QWidget):
         self.autostart.setToolTip("仅在此用户登录后启动。断开远程桌面通常不影响监控；注销、关机或睡眠会中断。")
         general_layout.addWidget(startup_frame)
         general_layout.addStretch()
-        self.refresh([], {"threshold": "50.00", "margin_threshold": None})
+        self.refresh([], {"threshold": "50.00", "margin_threshold": None}, CooldownPolicy())
         self._read_autostart()
 
     def _target_at(self, row):
@@ -500,11 +539,54 @@ class SettingsPage(QWidget):
     def _dirty_defaults(self):
         return self._defaults is not None and self._defaults != (self.threshold_edit.text(), self.margin_edit.text() or None)
 
+    def _dirty_policy(self):
+        policy = self._policy
+        return policy is not None and ((policy.scope, str(policy.normal_minutes), str(policy.spug_minutes)) !=
+            (self.scope_box.currentData(), self.normal_minutes_edit.text(), self.spug_minutes_edit.text()))
+
+    def has_unsaved_settings(self):
+        return self._dirty_defaults() or self._dirty_policy()
+
+    def _policy_status(self, message):
+        self.cooldown_note.setText(message)
+        self.cooldown_note.setVisible(bool(message))
+
+    def _restore_policy(self):
+        if self._policy is not None:
+            self.scope_box.setCurrentIndex(self.scope_box.findData(self._policy.scope))
+            self.normal_minutes_edit.setText(str(self._policy.normal_minutes))
+            self.spug_minutes_edit.setText(str(self._policy.spug_minutes))
+            self._policy_status('')
+            self._update_transfer_actions()
+
+    def _save_policy(self):
+        if self._on_cooldown is None:
+            return
+        minutes = []
+        try:
+            for field, name in ((self.normal_minutes_edit, '普通渠道'), (self.spug_minutes_edit, 'Spug')):
+                value = field.text().strip()
+                if not value.isascii() or not value.isdecimal() or not 1 <= int(value) <= 1440:
+                    raise ValueError(name + '的间隔须为 1–1440 的整分钟数。')
+                minutes.append(int(value))
+            policy = CooldownPolicy(self.scope_box.currentData(), *minutes)
+            result = self._on_cooldown(policy)
+        except ValueError as error:
+            self._policy_status(str(error))
+            return
+        if result is False:
+            self._policy_status('告警间隔未保存。可保留当前输入后重试。')
+            return
+        self._policy = policy
+        self._restore_policy()
+        self._policy_status('告警间隔已保存。')
+
     def _update_transfer_actions(self):
-        dirty = self._dirty_defaults()
+        dirty = self.has_unsaved_settings()
         self.transfer_note.setVisible(dirty)
-        self.restore_defaults_button.setEnabled(dirty)
-        tips = ("导出通知目标、凭据、通用阈值与监控时段，不含账户授权。", "新版 JSON 可同步监控时段；旧 JSON 或 .mt5cfg 保留本机时段。")
+        self.restore_defaults_button.setEnabled(self._dirty_defaults())
+        self.restore_cooldown_button.setEnabled(self._dirty_policy())
+        tips = ("导出通知目标、凭据、通用阈值、监控时段与告警间隔，不含账户授权。", "新版 JSON 可同步告警间隔；旧 JSON 或 .mt5cfg 未提供的设置保留本机值。")
         for button, handler, tip in zip((self.export_button, self.import_button), self._transfer_actions, tips):
             button.setEnabled(not dirty and handler is not None)
             button.setToolTip(self.transfer_note.text() if dirty else tip)
@@ -534,7 +616,15 @@ class SettingsPage(QWidget):
         self._restore_defaults()
         self._defaults_status("默认阈值已保存，仅对以后首次识别的账户生效。")
 
-    def refresh(self, targets, defaults=None):
+    def refresh(self, targets, defaults=None, policy=None):
+        if policy is not None and policy != self._policy:
+            dirty = self._dirty_policy()
+            self._policy = policy
+            if dirty and self._dirty_policy():
+                self._update_transfer_actions()
+                self._policy_status('已保存的间隔有变；保留你的草稿。可撤销间隔修改以重新载入。')
+            else:
+                self._restore_policy()
         if defaults is not None:
             values = defaults["threshold"], defaults["margin_threshold"]
             if values != self._defaults:

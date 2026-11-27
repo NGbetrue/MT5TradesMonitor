@@ -46,7 +46,7 @@ class StoreCooldownTests(unittest.TestCase):
         return self.store.authorized(job['id'], job['credential_id'], now=self.now, destination_key=key)
 
     def windows(self):
-        return [tuple(row) for row in self.store._db.execute('SELECT * FROM delivery_cooldowns ORDER BY route_key,account_key,category')]
+        return [tuple(row) for row in self.store._db.execute('SELECT * FROM delivery_cooldowns ORDER BY route_key,family,account_key')]
 
     def restart(self):
         self.store.close()
@@ -157,7 +157,7 @@ class StoreCooldownTests(unittest.TestCase):
         self.store.sample(other, '10000002', 'Synthetic', 'USD', -55, self.now)
         self.assertTrue(self.authorize(self.claim(), self.key))
 
-    def test_text_manual_never_reserves_while_automatic_account_and_risk_causes_are_independent(self):
+    def test_text_manual_never_reserves_and_shared_automatic_accounts_and_reasons_use_one_window(self):
         self.target('qq', 'qq')
         self.store.update_account(self.primary, target_ids=['qq'], margin_threshold='200')
         self.store.queue_test(account_id=self.primary)
@@ -173,10 +173,11 @@ class StoreCooldownTests(unittest.TestCase):
         self.store.update_account(beta, target_ids=['qq'])
         self.store.queue_test(account_id=beta)
         self.store.sample(beta, '10000003', 'Synthetic', 'USD', -55, self.now)
-        for _ in range(5):
+        for _ in range(2):
             self.assertTrue(self.authorize(self.claim(), self.key))
         self.assertIsNone(self.store.claim())
-        self.assertEqual(len(self.windows()), 8)
+        self.assertEqual(len(self.windows()), 2)
+        self.assertEqual(self.store._db.execute("SELECT COUNT(*) FROM deliveries WHERE state='suppressed'").fetchone()[0], 3)
 
     def test_atomic_racing_aliases_and_failed_sending_transition_leaves_no_reservation(self):
         self.loss_for(self.target('one'), self.target('two'))
@@ -220,7 +221,7 @@ class StoreCooldownTests(unittest.TestCase):
 
     def test_migration_only_recovers_proven_keys_and_applies_same_deadline_to_aliases(self):
         for key, state, age in (('sent', 'sent', 5), ('possible', 'unknown', 10), ('in-flight', 'sending', 6000),
-                                ('fresh', 'claimed', 1), ('expired', 'sent', 6000)):
+                                ('fresh', 'claimed', 1), ('expired', 'sent', 90000)):
             self.target(key, 'smtp' if key == 'expired' else 'qq')
             self.at(-age)
             self.loss_for(key)
@@ -233,7 +234,7 @@ class StoreCooldownTests(unittest.TestCase):
         with closing(sqlite3.connect(self.path)) as legacy:
             legacy.executescript('ALTER TABLE deliveries DROP COLUMN title; DROP TABLE delivery_cooldowns; DROP TABLE delivery_destination_keys; PRAGMA user_version=7;')
         self.store = Store(self.path)
-        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 11)
+        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 12)
         pending = self.store.unresolved_cooldown_targets(self.now)
         self.assertEqual({row['id'] for row in pending}, {'sent', 'possible', 'in-flight'})
         self.assertTrue(all(set(row) == {'id','kind','name','credential_id'} for row in pending))

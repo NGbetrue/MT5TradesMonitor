@@ -122,7 +122,7 @@ class SignedPnlTests(unittest.TestCase):
         others = [{field: value for field, value in row.items() if field != 'pnl_usd'} for row in self.store.accounts()]
         self.downgrade_to_v5()
         self.store = Store(self.path)
-        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 11)
+        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 12)
         self.assertEqual({row['id']: row['pnl_usd'] for row in self.store.accounts()}, known)
         self.assertEqual([{field: value for field, value in row.items() if field != 'pnl_usd'} for row in self.store.accounts()], others)
         self.assertEqual(self.store.history(), history)

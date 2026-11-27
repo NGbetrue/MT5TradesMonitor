@@ -9,6 +9,7 @@ from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPlainTextEdit, QPushButton, QWidget
 
+from monitor.cooldown import CooldownPolicy
 from monitor.pages import HistoryPage, SettingsPage
 from monitor.windows import AutostartError
 
@@ -396,6 +397,60 @@ class PagesTests(unittest.TestCase):
         self.assertIn("未保存", page.defaults_note.text())
         self.assertEqual(page.margin_edit.text(), "150.123")
         self.assertFalse(page.export_button.isEnabled())
+
+    def test_policy_defaults_validation_and_save_are_independent_of_edited_thresholds(self):
+        save, defaults = Mock(), Mock()
+        page = self.settings(on_cooldown=save, on_defaults=defaults, on_export=Mock(), on_import=Mock())
+        self.assertEqual((page.scope_box.currentData(), page.normal_minutes_edit.text(), page.spug_minutes_edit.text()), ('shared', '5', '30'))
+        self.assertIn('所有账号共用', page.scope_box.currentText())
+        page.threshold_edit.setText('100')
+        page.scope_box.setCurrentIndex(page.scope_box.findData('account'))
+        self.assertIn('每个账号独立', page.scope_box.currentText())
+        for field in (page.normal_minutes_edit, page.spug_minutes_edit):
+            for invalid in ('', '0', '-1', '1441', '5.5', '1e2'):
+                with self.subTest(field=field.accessibleName(), invalid=invalid):
+                    field.setText(invalid)
+                    page.save_cooldown_button.click()
+                    self.assertIn('1–1440', page.cooldown_note.text())
+                    self.assertEqual(field.text(), invalid)
+                    self.assertFalse(page.import_button.isEnabled())
+            field.setText('1')
+        save.assert_not_called()
+        page.spug_minutes_edit.setText('1440')
+        page.save_cooldown_button.click()
+        save.assert_called_once_with(CooldownPolicy('account', 1, 1440))
+        defaults.assert_not_called()
+        self.assertEqual(page.threshold_edit.text(), '100')
+        self.assertIn('已保存', page.cooldown_note.text())
+        self.assertFalse(page.restore_cooldown_button.isEnabled())
+        self.assertTrue(page.restore_defaults_button.isEnabled())
+        self.assertFalse(page.export_button.isEnabled())
+        page.restore_defaults_button.click()
+        self.assertTrue(page.export_button.isEnabled())
+        self.assertEqual(page.spug_minutes_edit.text(), '1440')
+
+    def test_policy_draft_survives_refresh_external_changes_and_failed_save_and_undo_loads_latest(self):
+        save = Mock(return_value=False)
+        page = self.settings(on_cooldown=save, on_defaults=Mock(), on_export=Mock(), on_import=Mock())
+        page.normal_minutes_edit.setText('13')
+        page.threshold_edit.setText('70')
+        page.save_defaults_button.click()
+        self.assertFalse(page.restore_defaults_button.isEnabled())
+        self.assertTrue(page.restore_cooldown_button.isEnabled())
+        revised = CooldownPolicy('account', 9, 22)
+        page.refresh(self.targets, {'threshold': '70.00', 'margin_threshold': None}, revised)
+        self.assertIn('草稿', page.cooldown_note.text())
+        self.assertEqual((page.scope_box.currentData(), page.normal_minutes_edit.text(), page.spug_minutes_edit.text()), ('shared', '13', '30'))
+        for button in (page.import_button, page.export_button):
+            self.assertFalse(button.isEnabled())
+            self.assertIn('间隔', button.toolTip())
+        page.save_cooldown_button.click()
+        self.assertIn('未保存', page.cooldown_note.text())
+        self.assertTrue(page.has_unsaved_settings())
+        page.restore_cooldown_button.click()
+        self.assertEqual((page.scope_box.currentData(), page.normal_minutes_edit.text(), page.spug_minutes_edit.text()), ('account', '9', '22'))
+        self.assertFalse(page.has_unsaved_settings())
+        self.assertTrue(page.import_button.isEnabled() and page.export_button.isEnabled())
 
     def test_small_screen_general_settings_are_scrollable_and_transfer_reachable(self):
         page = self.settings(on_export=Mock())

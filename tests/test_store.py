@@ -266,8 +266,7 @@ class LedgerTests(unittest.TestCase):
         self.store.failure(self.account, "offline", "中断", 101)
         self.store.sample(beta, "900001234", self.server, "USD", -1, now=102)
         self.store.sample(beta, "900001234", self.server, "USD", 1, now=107)
-        for expected_target, ours, others in (("feishu01", self.login, '900001234'), ("feishu01", self.login, '900001234'),
-                                             ("beta-mail", '900001234', self.login)):
+        for expected_target, ours, others in (("feishu01", self.login, '900001234'), ("beta-mail", '900001234', self.login)):
             job = self.store.claim(110)
             self.assertEqual(job["target_id"], expected_target)
             for alias in ('账户备注', '账户甲', '账户乙'):
@@ -275,9 +274,11 @@ class LedgerTests(unittest.TestCase):
             self.assertIn('MT5 账号：' + ours, job['text'])
             self.assertIn('MT5 服务器：' + self.server, job['text'])
             self.assertNotIn(others, job['text'])
-            self.assertTrue(self.store.authorized(job["id"]))
-            self.store.finish(job["id"])
+            self.assertTrue(self.store.authorized(job["id"], now=110))
+            self.store.finish(job["id"], now=110)
         self.assertIsNone(self.store.claim())
+        outage, = [item for item in self.store.history() if '中断' in item['reason']]
+        self.assertIn('不补发', outage['result'])
         self.assertEqual(self.row()["health"], "offline")
         self.assertEqual(next(row for row in self.store.accounts() if row["id"] == beta)["last_ok"], 107)
 

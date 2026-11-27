@@ -37,7 +37,11 @@ class XSendStoreTests(unittest.TestCase):
     def downgrade(self, *, fail=False):
         self.store.close()
         with closing(sqlite3.connect(self.path)) as db:
-            db.executescript('ALTER TABLE deliveries DROP COLUMN title; PRAGMA user_version=8;')
+            db.executescript('''DROP TRIGGER finish_manual_batch; DROP INDEX open_manual_batch; DROP TABLE manual_test_dispatches;
+                ALTER TABLE deliveries DROP COLUMN retry_anchor; ALTER TABLE deliveries DROP COLUMN title;
+                DROP TABLE delivery_cooldowns; CREATE TABLE delivery_cooldowns(route_key TEXT NOT NULL,family TEXT NOT NULL,
+                account_key TEXT NOT NULL,category TEXT NOT NULL,until REAL NOT NULL,owner INTEGER NOT NULL,
+                PRIMARY KEY(route_key,family,account_key,category)) WITHOUT ROWID; PRAGMA user_version=8;''')
             db.execute('INSERT INTO routes(account_id,target_id) VALUES(?,?)', (self.account, self.legacy))
             for state in ('pending','claimed','sending','sending_revoked','sent','failed','unknown'):
                 db.execute('''INSERT INTO deliveries(event_time,account_id,account,category,reason,target_id,kind,channel,text,
@@ -53,7 +57,7 @@ class XSendStoreTests(unittest.TestCase):
         original, = self.store.accounts()
         self.downgrade()
         self.store = Store(self.path)
-        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 11)
+        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 12)
         self.assertEqual(self.store.accounts(), [original])
         self.assertEqual(self.store.target_details(self.legacy)['kind'], 'spug')
         self.assertTrue(original['breached'] and original['margin_breached'])

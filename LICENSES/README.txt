@@ -28,7 +28,7 @@ without update-release.pub. No publisher private key is required to run locally.
 
 CPython: see CPython-LICENSE.txt (including bundled software notices).
 NumPy: the wheel's LICENSE.txt includes the notices for its linked numerical
-libraries. MetaTrader5, cryptography, CFFI, pycparser and the PyInstaller
+libraries. MetaTrader5, cryptography, truststore, CFFI, pycparser and the PyInstaller
 bootloader each retain their own terms; see the versioned folders.
 The Windows CRT and Visual C++ runtime are Microsoft software. The Qt package
 also includes the Windows software-rendering fallback; upstream materials:

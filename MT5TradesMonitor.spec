@@ -11,7 +11,7 @@ analysis = Analysis(
     pathex=[str(root)],
     binaries=[],
     datas=[entry for name in packages for entry in copy_metadata(name)] + ([(key, '.')] if key else []),
-    hiddenimports=["MetaTrader5._core", "numpy", "PySide6.QtWidgets"],
+    hiddenimports=["MetaTrader5._core", "numpy", "PySide6.QtWidgets", "truststore._windows"],
     excludes=["pytest", "tkinter", "IPython", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtDesigner", "PySide6.QtWebEngineWidgets"],
     noarchive=False,
 )

@@ -139,8 +139,11 @@ class HandoffTests(unittest.TestCase):
         Store(self.live).close()
         with closing(sqlite3.connect(self.live)) as old:
             latest = old.execute('PRAGMA user_version').fetchone()[0]
-            old.executescript('DROP TRIGGER finish_manual_batch; DROP INDEX open_manual_batch; '
-                              'DROP TABLE manual_test_dispatches; PRAGMA user_version=10;')
+            old.executescript('''DROP TRIGGER finish_manual_batch; DROP INDEX open_manual_batch; DROP TABLE manual_test_dispatches;
+                ALTER TABLE deliveries DROP COLUMN retry_anchor; DROP TABLE delivery_cooldowns;
+                CREATE TABLE delivery_cooldowns(route_key TEXT NOT NULL,family TEXT NOT NULL,account_key TEXT NOT NULL,
+                category TEXT NOT NULL,until REAL NOT NULL,owner INTEGER NOT NULL,
+                PRIMARY KEY(route_key,family,account_key,category)) WITHOUT ROWID; PRAGMA user_version=10;''')
         helper._snapshot(self.data, self.job)
         with self.assertRaises(HandoffError):
             candidate_probe(self.data, '0.0.0', self.token)

@@ -21,7 +21,7 @@ class ManualTestsIsolation(unittest.TestCase):
         self.enterContext(patch('time.time', new=lambda: self.now))
         self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / 'isolated.sqlite3'
         self.store = Store(self.path)
-        self.addCleanup(lambda: self.store.close())
+        self.addCleanup(lambda: self.store is not None and self.store.close())
         self.account = self.store.add_account('合成账户', r'C:\synthetic\terminal64.exe', '12345551', 'Synthetic', 50)
 
     def restart(self):
@@ -50,7 +50,10 @@ class ManualTestsIsolation(unittest.TestCase):
         self.store = None
         with closing(sqlite3.connect(self.path)) as db:
             db.executescript('''DROP TRIGGER finish_manual_batch; DROP INDEX open_manual_batch;
-                DROP TABLE manual_test_dispatches; PRAGMA user_version=10;''')
+                DROP TABLE manual_test_dispatches; DROP TABLE delivery_cooldowns; ALTER TABLE deliveries DROP COLUMN retry_anchor;
+                CREATE TABLE delivery_cooldowns(route_key TEXT NOT NULL,family TEXT NOT NULL,account_key TEXT NOT NULL,
+                    category TEXT NOT NULL,until REAL NOT NULL,owner INTEGER NOT NULL,
+                    PRIMARY KEY(route_key,family,account_key,category)) WITHOUT ROWID; PRAGMA user_version=10;''')
 
     def test_batch_may_outlive_owner_history_and_restart_without_duplicate_fee(self):
         self.store.update_account(self.account, target_ids=[self.key('alpha'), self.key('beta')])
@@ -162,7 +165,7 @@ class ManualTestsIsolation(unittest.TestCase):
                  ('id:unknown-owner', 'xsend', '', 'all', until, 888888), ('id:official-mail', 'text', self.account, 'loss', until, auto)])
             old.commit()
         self.store = Store(self.path)
-        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 11)
+        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 12)
         physical = {row[0] for row in self.store._db.execute('SELECT route_key FROM delivery_cooldowns')}
         self.assertEqual(physical, {'id:official', 'id:unknown-owner', 'id:official-mail'})
         self.assertEqual(self.store.accounts()[0]['breached'], True)

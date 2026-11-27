@@ -193,7 +193,7 @@ class LocalAccountTests(unittest.TestCase):
                 ALTER TABLE accounts DROP COLUMN pnl_usd; ALTER TABLE targets DROP COLUMN credential_id; DROP TABLE target_keys;
                 DROP TABLE local_exclusions; ALTER TABLE accounts DROP COLUMN attached; PRAGMA user_version=3;''')
         self.store = Store(self.database)
-        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 11)
+        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 12)
         self.assertEqual(self.row(key), snapshot)
         self.assertEqual(self.store.history(), history)
         self.assertEqual(self.adopt(), key)

@@ -23,6 +23,19 @@ def _load_extensions():
         raise RuntimeError("无法加载 MT5 组件")
 
 
+def _verify_spug_tls():
+    import ssl
+    from .spug_tls import create_context
+
+    context = create_context()
+    if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED or context.minimum_version < ssl.TLSVersion.TLSv1_2:
+        raise RuntimeError('Spug 的 TLS 安全设置不正确')
+    if sys.platform == 'win32':
+        from truststore import SSLContext
+        if not isinstance(context, SSLContext):
+            raise RuntimeError('Spug 未使用 Windows 证书验证')
+
+
 def _verify_spawn():
     worker = mp.get_context("spawn").Process(target=_load_extensions, daemon=True)
     try:
@@ -38,6 +51,7 @@ def _verify_spawn():
 
 
 def _verify_transfer(folder):
+    from .cooldown import CooldownPolicy
     from .machine import machine_name
     from .notify import Vault
     from .presentation import format_percent, format_usd_profit
@@ -54,10 +68,12 @@ def _verify_transfer(folder):
         source_vault.create('direct', 'spug_xsend', direct_config)
         source.add_target('直发自检', 'spug_xsend', 'direct')
         source.set_defaults("75", "200")
+        source.set_cooldown_policy(CooldownPolicy('account', 7, 40))
         export_settings(source, source_vault, file)
         result = import_settings(destination, destination_vault, file)
         targets = {row['kind']: row['id'] for row in destination.targets()}
         if (result.added != 2 or destination.defaults() != source.defaults() or destination.accounts()
+                or destination.cooldown_policy() != source.cooldown_policy()
                 or destination.history() or destination.claim() or set(targets) != {'webhook', 'spug_xsend'}
                 or destination_vault.load(targets['webhook'])['protocol'] != 'wecom'
                 or destination_vault.load(targets['spug_xsend']) != source_vault.load('direct')):
@@ -108,14 +124,19 @@ def _verify_delivery_history(folder):
 
 
 def _verify_intervals(folder):
+    from .cooldown import CooldownPolicy
     from .store import Store
 
     path = folder / 'intervals.db'
     with closing(Store(path)) as store:
         account = store.add_account('间隔自检', str(folder / 'terminal64.exe'), '810001', 'Offline', '50')
+        other = store.add_account('间隔自检乙', str(folder / 'second' / 'terminal64.exe'), '810002', 'Offline', '50')
         for kind, target in (('smtp', 'mail'), ('spug_xsend', 'direct')):
             store.add_target('间隔自检', kind, target)
         store.update_account(account, target_ids=['mail', 'direct'])
+        store.update_account(other, target_ids=['mail', 'direct'])
+        if store.cooldown_policy() != CooldownPolicy('shared', 5, 30):
+            raise RuntimeError('自动告警间隔默认设置异常')
 
     def manual_tests():
         with closing(Store(path)) as store:
@@ -131,12 +152,13 @@ def _verify_intervals(folder):
                 if sorted(admitted) != targets:
                     raise RuntimeError('手动测试不应被告警或上一次测试拦截')
 
-    def event(offset, expected):
+    def event(offset, expected, *, other_account=False):
         when = start + offset
         with closing(Store(path)) as store:
             store.mark_waiting()
-            store.sample(account, '810001', 'Offline', 'USD', 0, now=when - 0.5)
-            store.sample(account, '810001', 'Offline', 'USD', -50, now=when)
+            account_id, login = (other, '810002') if other_account else (account, '810001')
+            store.sample(account_id, login, 'Offline', 'USD', 0, now=when - 0.5)
+            store.sample(account_id, login, 'Offline', 'USD', -50, now=when)
             allowed = []
             while job := store.claim(now=when):
                 if store.authorized(job['id'], job['credential_id'], now=when):
@@ -152,6 +174,12 @@ def _verify_intervals(folder):
     for offset, expected in ((299, []), (300, ['smtp']),
                              (1799, ['smtp']), (1800, ['spug_xsend'])):
         event(offset, expected)
+    event(1801, [], other_account=True)
+    with closing(Store(path)) as store:
+        store.set_cooldown_policy(CooldownPolicy('account', 1, 2))
+    event(1802, ['smtp', 'spug_xsend'], other_account=True)
+    event(1862, ['smtp'], other_account=True)
+    event(1922, ['smtp', 'spug_xsend'], other_account=True)
 
 
 def _verify_schedule(folder):
@@ -240,12 +268,14 @@ def run_self_check(app):
             _verify_transfer(Path(temporary))
             stage = '桌面路径、直接通知目标和最近 200 条历史'
             _verify_delivery_history(Path(temporary))
-            stage = '连续手动测试与自动告警互不占用间隔，重启后保留 5 / 30 分钟边界'
+            stage = '连续手动测试、跨账户共享与独立计时、自定义间隔和重启边界'
             _verify_intervals(Path(temporary))
             stage = '全局时段、跨午夜、重启与手动测试'
             _verify_schedule(Path(temporary))
         stage = "独立进程加载 MT5 组件"
         _verify_spawn()
+        stage = '离线加载 Spug 证书验证组件'
+        _verify_spug_tls()
     except Exception as error:
         _report(f"自检失败：{stage}（{type(error).__name__}）。")
         return 1

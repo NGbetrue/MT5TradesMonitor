@@ -161,7 +161,7 @@ class HistoryRetentionTests(unittest.TestCase):
                     '原始结果',10,1,?)''', (self.account, state, state, 'old-' + state))
             legacy.commit()
         self.store = Store(self.path)
-        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 11)
+        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 12)
         old = self.store._db.execute('SELECT fallback_id,fallback_rev,loss_routed FROM accounts').fetchone()
         self.assertEqual(tuple(old), (None, 6, 1))
         self.assertEqual(self.store.accounts()[0]['target_ids'], ['group', 'mail'])

@@ -4,5 +4,6 @@ shiboken6==6.8.3
 MetaTrader5==5.0.6231
 numpy==2.2.6
 cryptography==50.0.2
+truststore==0.10.5
 cffi==2.1.1
 pycparser==3.12

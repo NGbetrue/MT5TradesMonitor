@@ -14,6 +14,7 @@ from cryptography.exceptions import InternalError, InvalidTag, UnsupportedAlgori
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
+from .cooldown import CooldownPolicy
 from .notify import DeliveryError, normalize_config
 from .schedule import MonitorSchedule
 from .spug import reserved_for_voice
@@ -25,7 +26,7 @@ class TransferError(ValueError):
 
 
 _FORMAT = 'MT5TradesMonitor.settings'
-_VERSION = 2
+_VERSION = 3
 _MAGIC = b"MT5TradesMonitor.cfg\x1a"
 _PREFIX = _MAGIC + b"\x01"
 _SALT_BYTES, _NONCE_BYTES, _TAG_BYTES = 16, 12, 16
@@ -180,19 +181,21 @@ def _read_settings(data, *, legacy):
         raise TransferError('配置不是有效的 UTF-8 JSON 文件，或含有重复字段。' + _FILE_GUIDANCE) from None
     if legacy:
         targets, defaults = _settings(document)
-        return targets, defaults, None
+        return targets, defaults, None, None
     if not isinstance(document, dict) or document.get('format') != _FORMAT:
         raise TransferError('配置标识或字段不正确。' + _FILE_GUIDANCE)
     version = document.get('version')
-    if type(version) is not int or version not in (1, _VERSION):
+    if type(version) is not int or version not in (1, 2, _VERSION):
         raise TransferError('此 JSON 配置版本不受支持，请核对两台机器的软件版本。')
     fields = {'format', 'version', 'defaults', 'targets'}
-    if version == _VERSION:
+    if version >= 2:
         fields.add('schedule')
+    if version >= 3:
+        fields.add('cooldown_policy')
     if document.keys() != fields:
         raise TransferError('配置字段不正确。' + _FILE_GUIDANCE)
     schedule = None
-    if version == _VERSION:
+    if version >= 2:
         value = document['schedule']
         if not isinstance(value, dict) or value.keys() != {'mode', 'start', 'end'}:
             raise TransferError('配置中的监控时段不完整，未导入。')
@@ -200,8 +203,14 @@ def _read_settings(data, *, legacy):
             schedule = MonitorSchedule(**value)
         except (TypeError, ValueError):
             raise TransferError('配置中的监控时段无效，未导入。请在原机检查开始和结束时间。') from None
+    policy = None
+    if version >= 3:
+        try:
+            policy = CooldownPolicy.from_dict(document['cooldown_policy'])
+        except (TypeError, ValueError):
+            raise TransferError('配置中的自动告警间隔无效，未导入。请在原机检查计时范围和分钟数。') from None
     targets, defaults = _settings({'defaults': document['defaults'], 'targets': document['targets']})
-    return targets, defaults, schedule
+    return targets, defaults, schedule, policy
 
 
 def _checked_target(store, row):
@@ -226,12 +235,14 @@ def export_settings(store, vault, filename):
     current = [_checked_target(store, row) for row in rows]
     defaults = store.defaults()
     schedule = store.schedule()
+    policy = store.cooldown_policy()
     try:
         targets, defaults = _settings({"defaults": defaults, "targets": [
             {"name": row["name"], "kind": row["kind"], "config": vault.load(row["credential_id"])} for row in current]})
     except DeliveryError:
         raise TransferError("有通知凭据无法读取，未导出。请用原 Windows 用户核对或重新配置该目标。") from None
-    document = {'format': _FORMAT, 'version': _VERSION, 'defaults': defaults, 'schedule': asdict(schedule), 'targets': targets}
+    document = {'format': _FORMAT, 'version': _VERSION, 'defaults': defaults, 'schedule': asdict(schedule),
+                'cooldown_policy': policy.as_dict(), 'targets': targets}
     plain = (json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
     if len(plain) > _MAX_FILE:
         raise TransferError('通知配置超过迁移文件的 8 MiB 上限。')
@@ -244,8 +255,9 @@ def export_settings(store, vault, filename):
             os.fsync(output.fileno())
         for row in current:
             _checked_target(store, row)
-        if rows != store.targets() or defaults != store.defaults() or schedule != store.schedule():
-            raise TransferError('导出期间通知目标、通用阈值或监控时段已变更，请重试。')
+        if (rows != store.targets() or defaults != store.defaults() or schedule != store.schedule()
+                or policy != store.cooldown_policy()):
+            raise TransferError('导出期间通知目标、通用阈值、监控时段或告警间隔已变更，请重试。')
         os.replace(temporary, path)
     finally:
         if temporary is not None:
@@ -312,7 +324,7 @@ def _import_settings(store, vault, filename, password):
         data = source.read(_MAX_FILE + 1)
     if len(data) > _MAX_FILE:
         raise TransferError("迁移文件超过 8 MiB，未读取或修改任何设置。")
-    targets, defaults, schedule = _read_settings(_decrypt(data, password) if legacy else data, legacy=legacy)
+    targets, defaults, schedule, policy = _read_settings(_decrypt(data, password) if legacy else data, legacy=legacy)
     del data
     existing, reserved = {}, set()
     current = [_checked_target(store, row) for row in store.targets()]
@@ -346,7 +358,7 @@ def _import_settings(store, vault, filename, password):
             staged = number
         for row in current:
             _checked_target(store, row)
-        store.import_notification_settings(registry, defaults, schedule=schedule)
+        store.import_notification_settings(registry, defaults, schedule=schedule, cooldown_policy=policy)
     except BaseException:
         for index in range(staged):
             with contextlib.suppress(DeliveryError, OSError):

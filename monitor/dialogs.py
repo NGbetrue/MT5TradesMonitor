@@ -1,16 +1,43 @@
 """本机监控的通知目标和逐账户授权对话框。"""
 
 import json
+from concurrent.futures import Future
+from threading import Thread
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QPushButton, QToolButton, QVBoxLayout,
 )
+from . import spug
 from .notify import normalize_config, validate
 from .spug import reserved_for_voice
 from .store import normalize_name
 from .webhook import DEFAULT_TEMPLATE, detect_protocol
+
+
+_tls_inflight = None
+
+
+def _tls_check():
+    """Called on the GUI thread; the worker owns no widgets or credentials."""
+    global _tls_inflight
+    if _tls_inflight is not None and not _tls_inflight.done():
+        return _tls_inflight
+    future = Future()
+
+    def run():
+        try:
+            outcome = True, spug.check_tls()
+        except spug.SpugError as error:
+            outcome = False, str(error)
+        except Exception:
+            outcome = False, '未能完成证书检查，请稍后重试。'
+        future.set_result(outcome)
+
+    Thread(target=run, name='Spug-TLS-check', daemon=True).start()
+    _tls_inflight = future
+    return future
 
 
 def _label(text="", *, muted=False):
@@ -154,7 +181,7 @@ class TargetDialog(_Dialog):
             hint = ("在 Spug 控制台取得开发者 Token 或有直发权限的 App Key；按平台要求将本机 VPS 出口 IP 加入白名单。"
                     "请先绑定所选通道的收件人，如关注并绑定微信公众号，只启用获授权的号码、邮箱和设备。\n"
                     "文字通道会收到完整账户提醒；语音只播报短标题。接口受理不代表送达或接听。"
-                    "同一凭证的自动告警共用 30 分钟冷却，期间只记录，不补发。手动测试不占用冷却。")
+                    "同一凭证的自动告警间隔默认为 30 分钟，可在「通用设置与移植」调整。冷却期间只记录，不补发。手动测试不占用冷却。")
         else:
             self._smtp_fields()
             hint = ("先在发件邮箱开启 SMTP 并获取授权码。默认以发件邮箱登录，使用隐式 TLS（465）；不同用户名、STARTTLS 或自定义端口可在高级选项中设置。"
@@ -225,9 +252,43 @@ class TargetDialog(_Dialog):
             options.addWidget(check)
         options.addStretch()
         self.form.addRow("发送通道（可多选）", options)
-        notice = _label("付费渠道；同一凭证的自动告警间隔 30 分钟。手动测试不受此限，每次确认都可能计费。")
+        notice = _label("付费渠道；同一凭证的自动告警间隔默认 30 分钟。手动测试不受此限，每次确认都可能计费。")
         notice.setStyleSheet("color: #884819; font-weight: 600;")
         self.form.addRow(notice)
+        self.tls_check_button = QPushButton('检查证书（不发通知）')
+        self.tls_check_button.setAutoDefault(False)
+        self.tls_check_button.setToolTip('只验证本机到 push.spug.cc 的 TLS 证书，不读取 Token，不测试推送权限。')
+        self.tls_check_button.clicked.connect(self._start_tls)
+        self.tls_status = _label('无需填写 Token。', muted=True)
+        self.tls_status.setAccessibleName('Spug 证书检查结果')
+        self.form.addRow(self.tls_check_button, self.tls_status)
+        self._tls_future = None
+        self._tls_timer = QTimer(self)
+        self._tls_timer.setInterval(80)
+        self._tls_timer.timeout.connect(self._poll_tls)
+
+    def _start_tls(self):
+        if self._tls_future is not None or self._on_saved is None:
+            return
+        try:
+            self._tls_future = _tls_check()
+        except RuntimeError:
+            self.tls_status.setText('无法启动证书检查，请稍后重试。')
+            return
+        self.tls_check_button.setEnabled(False)
+        self.tls_status.setStyleSheet('color: #526578;')
+        self.tls_status.setText('正在验证 push.spug.cc 的证书…')
+        self._tls_timer.start()
+
+    def _poll_tls(self):
+        if self._tls_future is None or not self._tls_future.done():
+            return
+        ok, text = self._tls_future.result()
+        self._tls_future = None
+        self._tls_timer.stop()
+        self.tls_status.setText(text)
+        self.tls_status.setStyleSheet('color: #176758;' if ok else 'color: #983d2c;')
+        self.tls_check_button.setEnabled(True)
 
     def _smtp_fields(self):
         self._field("host", "SMTP 服务器", "邮箱服务商的 SMTP 主机名")
@@ -345,6 +406,9 @@ class TargetDialog(_Dialog):
         self.accept()
 
     def done(self, result):
+        if self._kind == 'spug_xsend':
+            self._tls_timer.stop()
+            self._tls_future = None
         self.name_edit.setText("")
         for field in self.fields.values():
             field.setText("")
@@ -376,7 +440,7 @@ class RoutingDialog(_Dialog):
             item = QListWidgetItem(f"{target['name']}  ｜  {kind}")
             item.setData(Qt.ItemDataRole.UserRole, key)
             if target['kind'] == 'spug_xsend':
-                item.setToolTip("付费直发；同一凭证的自动告警跨账户、事件和通道共用 30 分钟冷却。手动测试不受此限，也不占用冷却。")
+                item.setToolTip("付费直发；同一凭证按本机设置的告警间隔计时（默认 30 分钟）。手动测试不受此限，也不占用冷却。")
             item.setCheckState(Qt.CheckState.Checked if key in existing else Qt.CheckState.Unchecked)
             self.choices.addItem(item)
             if key in existing:
@@ -394,7 +458,7 @@ class RoutingDialog(_Dialog):
             self.choices.hide()
             self.layout_box.addWidget(_label("尚无可分配的目标，请先到「通知设置」添加；旧 Spug 模板须编辑重配。"))
             self.layout_box.addStretch()
-        help_button = self._help("自动告警：普通文字渠道同一目标、同一账户的同类事件冷却 5 分钟；Spug 同一凭证跨账户、事件和通道共用 30 分钟。"
+        help_button = self._help("自动告警发往同一实际收件目标（Spug 为同一凭证）时共用间隔，不区分告警类型。默认所有账号共用，普通渠道 5 分钟、Spug 30 分钟；可在「通用设置与移植」改为逐账号或调整间隔。"
                                  "冷却中的自动告警只记录，不补发。手动测试不受此限，也不占用冷却。筛选不会改变勾选。", "分配说明")
         self._actions("保存分配", self._save, extra=help_button)
         self._show_count()

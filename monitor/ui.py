@@ -149,7 +149,7 @@ class MainWindow(QMainWindow):
         })
         self.history_page = HistoryPage(self)
         self.settings_page = SettingsPage(self, self._add_target, self._test_target, self._remove_target,
-            on_edit=self._edit_target, on_defaults=self._defaults, on_export=lambda: self._choose_transfer(False),
+            on_edit=self._edit_target, on_defaults=self._defaults, on_cooldown=self._save_cooldown, on_export=lambda: self._choose_transfer(False),
             on_import=lambda: self._choose_transfer(True))
         self.update_page = UpdatePage(self, self.workspace.path.parent, ordinary_session=self._ordinary_session,
             safe_to_install=self._safe_to_update, lock_ui=self._lock_for_update, exit_app=self._exit,
@@ -185,7 +185,7 @@ class MainWindow(QMainWindow):
         elif page == 1:
             self.history_page.refresh(store.history())
         elif page == 2:
-            self.settings_page.refresh(store.targets(), store.defaults())
+            self.settings_page.refresh(store.targets(), store.defaults(), store.cooldown_policy())
 
     def _flash(self, message, duration=7):
         self.note.setText(message)
@@ -221,7 +221,7 @@ class MainWindow(QMainWindow):
 
     def _safe_to_update(self):
         return not (self._quitting or self._dialogs or self._active_transfer is not None or self._choosing_transfer
-                    or self._confirming_paid_test or self.settings_page._dirty_defaults()
+                    or self._confirming_paid_test or self.settings_page.has_unsaved_settings()
                     or QApplication.activeModalWidget() or QApplication.activePopupWidget()
                     or any(edit.isModified() for edit in self.overview.table.findChildren(QLineEdit)))
 
@@ -338,11 +338,17 @@ class MainWindow(QMainWindow):
         self._commit(lambda: self.workspace.store.set_defaults(threshold, margin_threshold),
                      "通用阈值已保存。只对以后首次识别的账户生效，已有账户不变。")
 
+    def _save_cooldown(self, policy):
+        self._commit(lambda: self.workspace.store.set_cooldown_policy(policy), '自动告警间隔已保存。手动测试不受限制。')
+
     def _apply_schedule(self, schedule):
         self._commit(lambda: self.workspace.set_schedule(schedule), '监控时段已应用，对本机所有账户生效。')
 
     def _choose_transfer(self, importing):
         if self._quitting or self._choosing_transfer or self._active_transfer is not None:
+            return
+        if self.settings_page.has_unsaved_settings():
+            self._flash(self.settings_page.transfer_note.text())
             return
         self._choosing_transfer = True
         try:
@@ -354,9 +360,12 @@ class MainWindow(QMainWindow):
                 password = legacy_password(self)
                 if password is None:
                     return
-            elif importing and not _message(self, "导入配置", "合并通知目标并更新默认阈值。若配置含监控时段，将同步到本机并立即生效；不改变已有账户授权。", confirm="导入"):
+            elif importing and not _message(self, "导入配置", "合并通知目标并更新默认阈值；文件中的监控时段和自动告警间隔也会生效。缺少的设置保留本机值，已有账户授权不变。", confirm="导入"):
                 return
             if self._quitting:
+                return
+            if self.settings_page.has_unsaved_settings():
+                self._flash(self.settings_page.transfer_note.text())
                 return
             db_path, vault = self.workspace.path, self.workspace.vault
 
@@ -408,7 +417,7 @@ class MainWindow(QMainWindow):
         if importing:
             self._flash(f"导入完成：新增 {result.added} 个，跳过 {result.skipped} 个，重名另存 {result.renamed} 个。", 12)
         else:
-            self._flash(f"已导出 {result} 个目标、默认阈值及监控时段。JSON 含明文凭据，请妥善保管。", 12)
+            self._flash(f"已导出 {result} 个目标、默认阈值、监控时段及自动告警间隔。JSON 含明文凭据，请妥善保管。", 12)
 
     def probe_requested(self, path, login, server, callback):
         self.workspace.request_probe(path, login, server, callback)

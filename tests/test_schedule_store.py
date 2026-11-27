@@ -85,9 +85,13 @@ class ScheduleStoreTests(unittest.TestCase):
         self.routes('smtp')
         self.sample()
         self.assertEqual(self.store.schedule_snapshot(), ('all_day', 0))
-        self.store._db.execute('PRAGMA user_version=9')
+        self.store._db.executescript('''DROP TRIGGER finish_manual_batch; DROP INDEX open_manual_batch; DROP TABLE manual_test_dispatches;
+            ALTER TABLE deliveries DROP COLUMN retry_anchor; DROP TABLE delivery_cooldowns;
+            CREATE TABLE delivery_cooldowns(route_key TEXT NOT NULL,family TEXT NOT NULL,account_key TEXT NOT NULL,
+            category TEXT NOT NULL,until REAL NOT NULL,owner INTEGER NOT NULL,
+            PRIMARY KEY(route_key,family,account_key,category)) WITHOUT ROWID; PRAGMA user_version=9;''')
         self.reopen()
-        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 11)
+        self.assertEqual(self.store._db.execute('PRAGMA user_version').fetchone()[0], 12)
         self.assertEqual(self.store.schedule(), MonitorSchedule())
         self.assertTrue(self.account_row()['breached'])
         self.assertEqual(self.account_row()['target_ids'], ['smtp'])
