@@ -17,7 +17,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 
 import run
-from monitor import windows
+from monitor import __version__, windows
 from monitor.ui import MainWindow
 
 
@@ -71,10 +71,12 @@ class ApplicationTests(unittest.TestCase):
         self.assertEqual(list(self.folder.glob("*.sqlite3")), [self.folder / "live.sqlite3"])
 
     def test_compact_home_shows_local_machine_without_guide_or_idle_status_paragraph(self):
-        with patch('monitor.ui.machine_name', return_value='TEST-VPS-01'):
+        with patch('monitor.ui.machine_name', return_value='VPS-01'):
             window = self.window()
-        self.assertIn('TEST-VPS-01', window.host_label.accessibleName())
-        self.assertTrue(window.os_label.text() and window.host_label.isVisible())
+        self.assertEqual(window.host_label.text(), 'VPS-01')
+        self.assertEqual(window.host_label.accessibleName(), '本机名称：VPS-01')
+        self.assertEqual(window.version_label.text(), f'软件版本：{__version__}')
+        self.assertTrue(window.version_label.isVisible() and window.host_label.isVisible())
         self.assertFalse(any('使用指南' in button.text() for button in window.findChildren(QPushButton)))
         self.assertFalse(any('仅监控' in label.text() for label in window.findChildren(QLabel) if label.isVisible()))
         self.assertFalse(window.note.isVisible())
@@ -82,6 +84,17 @@ class ApplicationTests(unittest.TestCase):
         self.assertTrue(window.note.isVisible())
         window._tick()
         self.assertFalse(window.note.isVisible())
+
+    def test_sidebar_keeps_full_long_machine_name_available_across_pages(self):
+        hostname = 'LONG-VPS-NAME-' * 4 + '01'
+        with patch('monitor.ui.machine_name', return_value=hostname):
+            window = self.window()
+        self.assertNotEqual(window.host_label.text(), hostname)
+        self.assertTrue(window.host_label.text().endswith('01'))
+        self.assertEqual(window.host_label.toolTip(), hostname)
+        window.select_page(3)
+        self.assertTrue(window.host_label.isVisible() and window.version_label.isVisible())
+        self.assertIn(f'当前版本 {__version__}  ·  Windows x64', [label.text() for label in window.update_page.findChildren(QLabel)])
 
     def test_account_qq_button_records_official_failure_without_queuing_any_mail(self):
         from monitor.notify import DeliveryError, Dispatcher

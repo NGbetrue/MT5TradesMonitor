@@ -5,13 +5,14 @@ from contextlib import closing
 import sqlite3
 import time
 
-from PySide6.QtCore import QSysInfo, Qt, QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QPushButton, QStackedWidget, QSystemTrayIcon,
     QVBoxLayout, QWidget,
 )
 
+from . import __version__
 from .dialogs import RoutingDialog, TargetDialog
 from .machine import machine_name
 from .notify import destination_changed
@@ -114,18 +115,16 @@ class MainWindow(QMainWindow):
             self.nav.append(button)
             left.addWidget(button)
         left.addStretch()
-        left.addWidget(_label("计算机", "railHint"))
+        left.addWidget(_label("本机名称", "railHint"))
         hostname = machine_name()
         self.host_label = _label("", "machineName")
-        self.host_label.setText(self.host_label.fontMetrics().elidedText(hostname, Qt.TextElideMode.ElideRight, 125))
+        self.host_label.setText(self.host_label.fontMetrics().elidedText(hostname, Qt.TextElideMode.ElideMiddle,
+            rail.width() - left.contentsMargins().left() - left.contentsMargins().right()))
         self.host_label.setToolTip(hostname)
-        self.host_label.setAccessibleName("计算机名：" + hostname)
+        self.host_label.setAccessibleName("本机名称：" + hostname)
         left.addWidget(self.host_label)
-        os_name = QSysInfo.prettyProductName() or QSysInfo.kernelType()
-        self.os_label = _label("", "railHint")
-        self.os_label.setText(self.os_label.fontMetrics().elidedText(os_name, Qt.TextElideMode.ElideRight, 125))
-        self.os_label.setToolTip(os_name)
-        left.addWidget(self.os_label)
+        self.version_label = _label(f"软件版本：{__version__}", "railHint")
+        left.addWidget(self.version_label)
         root.addWidget(rail)
 
         body = QVBoxLayout()
