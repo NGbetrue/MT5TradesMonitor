@@ -153,11 +153,6 @@ def _loss_values(actual, threshold, observed):
     return f"浮亏：{actual} 美元\n阈值：{threshold} 美元\n时间：{observed}"
 
 
-def _loss_text(alias, actual, threshold, observed):
-    """旧库迁移用原格式，不把当前机器误作旧事件的来源。"""
-    return f"账户备注：{alias}\n" + _loss_values(actual, threshold, observed)
-
-
 def _qq_diagnostic(error):
     text = _clean_text(error)
     unknown = text.startswith("投递结果未知") or any(word in text for word in ("待审", "异步请求"))
@@ -399,14 +394,12 @@ class Store:
         for field in ("event_id TEXT", "fallback_id TEXT", "fallback_rev INTEGER NOT NULL DEFAULT 0", "is_fallback INTEGER NOT NULL DEFAULT 0"):
             self._db.execute("ALTER TABLE deliveries ADD COLUMN " + field)
         self._db.execute("CREATE UNIQUE INDEX one_fallback_per_event ON deliveries(event_id,target_id) WHERE is_fallback=1")
-        legacy = self._db.execute("""SELECT d.id,d.account,d.actual,d.threshold,d.text,d.event_time,a.login
-            FROM deliveries d LEFT JOIN accounts a ON a.id=d.account_id WHERE d.category='loss'
-            AND d.state IN ('pending','claimed','sending','sending_revoked')""").fetchall()
+        legacy = self._db.execute("""SELECT id,actual,threshold,text,event_time FROM deliveries WHERE category='loss'
+            AND state IN ('pending','claimed','sending','sending_revoked')""").fetchall()
         for row in legacy:
             matched = re.search(r"(?m)^采集时间（监控机）：(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})$", row['text'])
             observed = matched.group(1) if matched else datetime.fromtimestamp(row['event_time']).strftime('%Y-%m-%d %H:%M:%S')
-            alias = _redact_login(row['account'], row['login']) if row['login'] else row['account']
-            self._db.execute("UPDATE deliveries SET text=? WHERE id=?", (_loss_text(alias, row['actual'], row['threshold'], observed), row['id']))
+            self._db.execute("UPDATE deliveries SET text=? WHERE id=?", (_loss_values(row['actual'], row['threshold'], observed), row['id']))
 
     @contextmanager
     def _write(self):
@@ -592,7 +585,7 @@ class Store:
             if self._db.execute("SELECT 1 FROM accounts WHERE login=? AND server=?", (login, server)).fetchone():
                 raise ValueError("此服务器上的这个账号已经添加。")
             if not self._available_name(name, login):
-                raise ValueError("账户备注重复，或脱敏后的通知称呼与已有账户相同。请输入不同的备注。")
+                raise ValueError("账户备注重复或脱敏后相同。请输入不同的备注。")
             return self._insert(name, path, terminal_key, login, server, threshold, margin_threshold)
 
     def adopt_local(self, path, login, server, live_paths, *, observed_at=None) -> str | None:
@@ -639,7 +632,7 @@ class Store:
             if not account:
                 raise ValueError('找不到此账户。')
             if not self._available_name(name, account['login'], account_id):
-                raise ValueError('账户备注重复，或脱敏后的通知称呼与已有账户相同。请输入不同的备注。')
+                raise ValueError('账户备注重复或脱敏后相同。请输入不同的备注。')
             self._db.execute('UPDATE accounts SET name=? WHERE id=?', (name, account_id))
 
     def stop_local(self, account_id):
@@ -779,8 +772,7 @@ class Store:
 
     def _emit(self, account, category, reason, actual, threshold, timestamp, text, destinations) -> int:
         if account is not None:
-            alias = _redact_login(account['name'], account['login'])
-            text = (f"账户备注：{alias}\nMT5 账号：{account['login']}\nMT5 服务器：{account['server']}\n"
+            text = (f"MT5 账号：{account['login']}\nMT5 服务器：{account['server']}\n"
                     f"监控 VPS：{machine_name()}\n{text}")
         args = account, category, reason, actual, threshold, timestamp, text
         if category not in ("test", "config_test") and not account["enabled"]:
@@ -1054,8 +1046,11 @@ class Store:
                     continue
                 if self._cooling(job, timestamp, window):
                     continue
-                self._db.execute("UPDATE deliveries SET state='claimed',result='准备发送' WHERE id=?", (job["id"],))
                 result = {key: job[key] for key in ('id', 'target_id', 'kind', 'text')}
+                if job['account_id'] is not None and result['text'].startswith('账户备注：'):
+                    result['text'] = result['text'].partition('\n')[2]
+                self._db.execute("UPDATE deliveries SET state='claimed',result='准备发送',text=? WHERE id=?",
+                                 (result['text'], job['id']))
                 if cooldown.manual(job['category']):
                     result['manual_test'] = True
                 if job['kind'] == 'spug_xsend':

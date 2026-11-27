@@ -1,14 +1,16 @@
 from pathlib import Path
+import os
 
 from PyInstaller.utils.hooks import copy_metadata
 
 root = Path(SPECPATH)
+key = os.environ.get('MT5_BUILD_UPDATE_PUBLIC_KEY')
 packages = ("PySide6-Essentials", "shiboken6", "MetaTrader5", "numpy")
 analysis = Analysis(
     [str(root / "run.py")],
     pathex=[str(root)],
     binaries=[],
-    datas=[entry for name in packages for entry in copy_metadata(name)],
+    datas=[entry for name in packages for entry in copy_metadata(name)] + ([(key, '.')] if key else []),
     hiddenimports=["MetaTrader5._core", "numpy", "PySide6.QtWidgets"],
     excludes=["pytest", "tkinter", "IPython", "PySide6.QtQml", "PySide6.QtQuick", "PySide6.QtDesigner", "PySide6.QtWebEngineWidgets"],
     noarchive=False,

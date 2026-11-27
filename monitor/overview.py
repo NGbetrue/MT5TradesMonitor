@@ -371,7 +371,7 @@ class OverviewPage(QWidget):
         if account is None:
             return
         name, accepted = QInputDialog.getText(
-            self, "修改账户备注", "备注会出现在通知中，请勿填写完整账号或个人资料。", text=account["name"])
+            self, "修改账户备注", "仅在本机显示，不随通知发送。", text=account["name"])
         if accepted and name.strip() != account["name"] and account_id in self._accounts:
             self._row_action("rename", account_id, name.strip())
 

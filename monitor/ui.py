@@ -7,7 +7,7 @@ import time
 
 from PySide6.QtCore import QSysInfo, Qt, QTimer
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QMainWindow,
+    QApplication, QButtonGroup, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
     QMenu, QMessageBox, QPushButton, QStackedWidget, QSystemTrayIcon,
     QVBoxLayout, QWidget,
 )
@@ -22,10 +22,11 @@ from .store import Store
 from .theme import app_icon
 from .transfer import TransferError, export_settings, import_settings
 from .transfer_dialog import choose_file, legacy_password
+from .update_ui import UpdatePage
 from .workspace import Workspace
 
 
-PAGES = ("账户总览", "提醒记录", "通知设置")
+PAGES = ("账户总览", "提醒记录", "通知设置", "软件更新")
 
 
 def _label(text, style):
@@ -65,6 +66,7 @@ class MainWindow(QMainWindow):
         self._choosing_transfer = False
         self._confirming_paid_test = False
         self._schedule_marker = None
+        self._ordinary_session = list_terminals is None and check_running is None
         self.setWindowIcon(app_icon())
         self.resize(1180, 735)
         self.setMinimumSize(820, 570)
@@ -150,7 +152,11 @@ class MainWindow(QMainWindow):
         self.settings_page = SettingsPage(self, self._add_target, self._test_target, self._remove_target,
             on_edit=self._edit_target, on_defaults=self._defaults, on_export=lambda: self._choose_transfer(False),
             on_import=lambda: self._choose_transfer(True))
-        for page in (self.overview, self.history_page, self.settings_page):
+        self.update_page = UpdatePage(self, self.workspace.path.parent, ordinary_session=self._ordinary_session,
+            safe_to_install=self._safe_to_update, lock_ui=self._lock_for_update, exit_app=self._exit,
+            confirm=lambda title, text, action: _message(self, title, text, confirm=action),
+            announce=lambda text: self._flash(text, 20))
+        for page in (self.overview, self.history_page, self.settings_page, self.update_page):
             self.stack.addWidget(page)
         self.setWindowTitle("MT5TradesMonitor  ·  本机 MT5 监控")
         self.select_page(0)
@@ -192,6 +198,9 @@ class MainWindow(QMainWindow):
             return
         try:
             self._poll_transfer()
+            self.update_page.poll()
+            if self._quitting:
+                return
             changed = self.workspace.poll()
             now = time.monotonic()
             history_due = self.stack.currentIndex() == 1 and now >= self._next_history
@@ -210,6 +219,17 @@ class MainWindow(QMainWindow):
                 self.note.hide()
         except (sqlite3.Error, OSError):
             self._flash("本机数据无法更新：请检查磁盘空间和目录权限。表内读数可能已过期。")
+
+    def _safe_to_update(self):
+        return not (self._quitting or self._dialogs or self._active_transfer is not None or self._choosing_transfer
+                    or self._confirming_paid_test or self.settings_page._dirty_defaults()
+                    or QApplication.activeModalWidget() or QApplication.activePopupWidget()
+                    or any(edit.isModified() for edit in self.overview.table.findChildren(QLineEdit)))
+
+    def _lock_for_update(self, locked):
+        self.centralWidget().setEnabled(not locked)
+        if locked:
+            self.select_page(3)
 
     def _present(self, dialog):
         self._dialogs.add(dialog)
@@ -238,6 +258,8 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def _tray_exit(self):
+        if self.update_page.preparing:
+            return
         self._restore()
         if _message(self, "退出监控", "退出后不再采集或发送通知，确定停止吗？", confirm="退出并停止监控"):
             self._exit()
@@ -247,6 +269,7 @@ class MainWindow(QMainWindow):
             return
         self._quitting = True
         self.timer.stop()
+        self.update_page.stop()
         self._transfer_pool.shutdown(wait=True)
         self.workspace.close()
         if self.tray is not None:
@@ -259,6 +282,9 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         if self._quitting:
             event.accept()
+            return
+        if self.update_page.preparing:
+            event.ignore()
             return
         box = QMessageBox(self)
         box.setWindowTitle("关闭监控窗口")

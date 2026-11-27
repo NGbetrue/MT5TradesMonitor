@@ -266,11 +266,12 @@ class LedgerTests(unittest.TestCase):
         self.store.failure(self.account, "offline", "中断", 101)
         self.store.sample(beta, "900001234", self.server, "USD", -1, now=102)
         self.store.sample(beta, "900001234", self.server, "USD", 1, now=107)
-        for expected_target, expected_account in (("feishu01", "账户甲"), ("feishu01", "账户甲"), ("beta-mail", "账户乙")):
+        for expected_target, ours, others in (("feishu01", self.login, '900001234'), ("feishu01", self.login, '900001234'),
+                                             ("beta-mail", '900001234', self.login)):
             job = self.store.claim(110)
             self.assertEqual(job["target_id"], expected_target)
-            self.assertIn(expected_account, job["text"])
-            ours, others = (self.login, '900001234') if expected_account == '账户甲' else ('900001234', self.login)
+            for alias in ('账户备注', '账户甲', '账户乙'):
+                self.assertNotIn(alias, job['text'])
             self.assertIn('MT5 账号：' + ours, job['text'])
             self.assertIn('MT5 服务器：' + self.server, job['text'])
             self.assertNotIn(others, job['text'])
@@ -384,9 +385,9 @@ class LedgerTests(unittest.TestCase):
         for includes_identity in (False, True):
             job = self.store.claim()
             self.assertIn("测试", job["text"])
-            for field in (self.login, self.server, "账户甲", "监控 VPS："):
+            for field in (self.login, self.server, "监控 VPS："):
                 self.assertEqual(field in job['text'], includes_identity)
-            for field in ('美元', '浮亏：', '阈值：', '保证金比：'):
+            for field in ('账户甲', '账户备注', '美元', '浮亏：', '阈值：', '保证金比：'):
                 self.assertNotIn(field, job['text'])
             self.assertTrue(self.store.authorized(job["id"]))
             self.store.finish(job["id"])

@@ -80,7 +80,8 @@ def _verify_transfer(folder):
         source.sample(account, login, server, 'USC', '-5000', margin='1', margin_level='9778.155')
         job = source.claim()
         if (format_usd_profit(source.accounts()[0]['pnl_usd']) != '-50.00' or not job or
-                f'MT5 账号：{login}' not in job['text'] or f'监控 VPS：{machine_name()}' not in job['text']):
+                not job['text'].startswith(f'MT5 账号：{login}\nMT5 服务器：{server}\n监控 VPS：{machine_name()}\n') or
+                '自检账户' in job['text'] or '账户备注：' in job['text']):
             raise RuntimeError('浮亏触线通知或账户身份不正确')
 
 

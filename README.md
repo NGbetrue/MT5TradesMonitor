@@ -1,38 +1,13 @@
-# MT5TradesMonitor 2.8.1 · Windows 本机版
+# MT5TradesMonitor
 
-退出旧版，完整解压 `MT5TradesMonitor-2.8.1-win-x64.zip`，保留 `_internal`，双击 `MT5TradesMonitor.exe`。同一 Windows 用户的账户、监控时段和通知配置无需重设；不要用旧版打开升级后的库。若程序换了目录，请重新设置登录自启。
+在 Windows 上监控多个 MT5 账户的浮动盈亏和保证金比，触及告警阈值时发送通知。不下单，不切换账户。
 
-### 监控与通知
+## 快速开始
 
-- 读取当前 Windows 用户、同一会话中已运行的 MT5。支持一机多号，用账号和券商服务器核对身份；既不切换账号，也不交易。只监控有权查看的账户。
-- **监控时段：**「账户总览 → 监控时段」统一控制本机所有账户，默认全天。自定义时段按 **VPS 的 Windows 本地时间**每天重复；例如 `22:00–06:00` 从今晚 22:00 开始，次日 06:00 停止。应用后立即生效，重启保留。
-- 时段外暂停自动采集与告警，不关闭 MT5；显示最后有效值和时间，不把暂停当成断线或风险解除。上个时段未发出的自动告警不补发；已经提交的通知无法撤回。下次进入时段先取新读数，持续超线不重复报警。手动连接测试和手动测试通知仍可用。
-- 首页显示全账户**净浮动盈亏（美元）**：USD 原值、USC ÷ 100，浮盈为正、浮亏为负。浮亏金额 ≥ 上限才触发金额报警。保证金比显示两位小数；使用保证金时以**未舍入**的比例 ≤ 下限触发。断线保留最后有效值，重启不重复提醒。
-- **Spug 直发（付费）：**按[官方直发文档](https://push.spug.cc/guide/xsend)绑定个人接收渠道，将监控 VPS 的出口 IP 加入白名单。在「通知设置 → 新增 Spug 直发」填开发者 Token 或有对应权限的 App Key，勾选 **微信公众号、语音、邮件、App** 中需要的项，然后按账户授权。无需模板，不使用 Spug 的默认接收渠道，也不发短信。
-- 公众号、邮件、App 收文字详情（含 MT5 账号、券商服务器和 VPS 名）；语音只发短标题，不播报明细。同时勾选时，文字和语音分开提交。设置页可单独测试，付费测试须先确认；用「提醒记录」中的请求编号对照 [Spug 发送记录](https://push.spug.cc/console/records)。接口受理不代表送达或接听；部分失败不自动重发。
-- **手动测试不限间隔：**设置页「测试」、账户测试通知和 QQ「测试主动告警」可连续使用，不占用或延长自动告警间隔。Spug 每次确认都可能收费；平台自身的限频仍会记录。旧版已拦下的测试不会自动补发，需要时重新点「测试」。
-- **自动告警间隔（每台 VPS 独立）：**同一 Spug 凭证跨账户、告警类型和勾选通道共用 **30 分钟**；直接 SMTP、QQ、Webhook（含飞书、企微）按同账户、同类告警、同收件目标间隔 **5 分钟**。从外发尝试起算，重启不清零；间隔内的重复告警仅记录，不补发。持续超线不循环提醒。
-- 提醒记录只保留按触发时间计算的最近 **200 条**。更早但尚未完成的直接通知仍留在后台队列，处理完即清理，不会重新进入历史。
-- 「通知设置 → 通用设置与移植」中的导入和导出每次默认打开**当前 Windows 用户的桌面**。导出 JSON 无需口令，含通知凭据和默认阈值，请勿公开。本机凭据仍由当前用户 DPAPI 保护；旧版 `.mt5cfg` 可用原口令导入。远程桌面中看到的是 VPS 用户桌面，不是连接它的电脑桌面。
-- 新版 JSON 一并导出监控时段，导入后按新 VPS 的本地时间立即生效；旧 JSON 或 `.mt5cfg` 不修改现有时段。导入仍不迁移 MT5 账号、单户阈值、收件授权或历史。
+1. 从 [GitHub Releases](https://github.com/NGbetrue/MT5TradesMonitor/releases) 下载 Windows x64 压缩包，完整解压到独立目录。
+2. 登录要监控的 MT5 账户，保持终端运行，在同一 Windows 会话中双击 `MT5TradesMonitor.exe`。
+3. 在账户行设置浮亏上限和保证金比下限。在「通知设置」添加渠道，再回到账户行选择「通知目标」。
 
-[首次使用](docs/首次使用.md) · [验证记录](docs/验证记录.md)
+源码运行（Python 3.11 x64）：先执行 `py -3.11 -m pip install -r requirements.txt`，再执行 `py -3.11 run.py`。
 
-### 源码运行、测试与打包
-
-Windows PowerShell，Python 3.11 x64：
-
-```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements-build.txt
-.\.venv\Scripts\python.exe run.py
-.\.venv\Scripts\python.exe -m unittest discover -s tests -q
-.\.venv\Scripts\python.exe run.py --self-test
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package.ps1
-```
-
-Windows 运行包、源码包和校验值在 `dist/v2.8.1`。仅运行源码可只安装 `requirements.txt`。
-
-### 许可证
-
-本项目自有源码采用 [MIT 许可证](LICENSE)。PySide6、MetaTrader5 等第三方依赖遵循各自的许可证。
+[首次使用](docs/首次使用.md) · [软件更新](docs/自动更新.md) · [MIT 许可证](LICENSE)

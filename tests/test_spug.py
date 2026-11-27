@@ -19,7 +19,7 @@ URL = 'https://push.spug.cc/xsend/' + TOKEN
 OLD_URL = URL.replace('/xsend/', '/send/')
 CONFIG = {'token': TOKEN, 'channels': ['wx_mp', 'voice', 'mail', 'app']}
 PRIVATE = 'private-test-marker'
-DETAIL = '账户备注：Synthetic\nMT5 账号：12345555\n监控 VPS：VPS-PRIVATE\n浮亏：99.09 美元；' + PRIVATE
+DETAIL = 'MT5 账号：12345555\nMT5 服务器：Synthetic\n监控 VPS：VPS-PRIVATE\n浮亏：99.09 美元；' + PRIVATE
 ACK = b'{"code":200,"msg":"ok","request_id":"synthetic-ack_ID"}'
 
 
@@ -210,9 +210,10 @@ class SpugTests(unittest.TestCase):
                                           spug.XSendGroup('voice', 'accepted', request_id='voice-ref')))
         store.finish(job_id, receipt, now=100)
         text, voice = self.packets()
-        for marker in ('99.09', '12345555', '测试账户', 'Test-Broker'):
+        for marker in ('99.09', '12345555', 'Test-Broker', '监控 VPS：'):
             self.assertIn(marker, text['content'])
-        self.assertNotIn('已经改名', text['content'])
+        for marker in ('账户备注', '测试账户', '已经改名'):
+            self.assertNotIn(marker, text['content'])
         self.assertEqual(voice, {'title': '浮亏告警', 'channel': 'voice'})
         result = store.history()[0]['result']
         for marker in ('text-ref', 'voice-ref', '余额'):

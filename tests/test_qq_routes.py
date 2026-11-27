@@ -49,12 +49,12 @@ class QQRoutesTests(unittest.TestCase):
     def test_loss_identity_and_amount_fields_match_across_all_selected_targets(self):
         self.route(self.a, ['qa', 'fs', 'mb', 'ma'])
         self.cross()
-        expected = ['账户备注：账户甲', 'MT5 账号：123456789', 'MT5 服务器：Synthetic', '浮亏：51.20 美元',
+        expected = ['MT5 账号：123456789', 'MT5 服务器：Synthetic', '浮亏：51.20 美元',
                     '阈值：50.00 美元', '时间：' + datetime.fromtimestamp(100).strftime('%Y-%m-%d %H:%M:%S')]
         for target in ('fs', 'qa', 'ma', 'mb'):
             job = self.first(target)
             lines = job['text'].splitlines()
-            machine = lines.pop(3)
+            machine = lines.pop(2)
             self.assertTrue(machine.startswith('监控 VPS：') and machine.removeprefix('监控 VPS：'))
             self.assertEqual(lines, expected)
             self.store.finish(job['id'], 'HTTP 429，限频' if target == 'qa' else None, now=100)
@@ -206,9 +206,8 @@ class QQRoutesTests(unittest.TestCase):
         self.assertEqual(self.store.queue_qq_test(self.a), 1)
         qq_job = self.first('qa', time.time()+1)
         self.store.finish(qq_job['id'], 'QQ 拒绝', now=time.time())
-        self.assertIn('账户备注：账户甲', qq_job['text'])
         self.assertIn('MT5 账号：123456789', qq_job['text'])
-        for private in ('账户乙', '987654321', '美元', '阈值：', '51.20'):
+        for private in ('账户甲', '账户乙', '账户备注', '987654321', '美元', '阈值：', '51.20'):
             self.assertNotIn(private, qq_job['text'])
         self.assertTrue(all(row['actual'] is None for row in self.store.history()))
         self.assertIsNone(self.store.claim(time.time()+1))
@@ -288,7 +287,7 @@ class QQRoutesTests(unittest.TestCase):
             self.assertIsNone(migrated.claim(419))
             job = migrated.claim(420)
             self.assertEqual(job['target_id'], 'mail')
-            self.assertEqual(job['text'], '账户备注：旧账户\n浮亏：51.20 美元\n阈值：50.00 美元\n时间：2001-09-11 00:00:00')
+            self.assertEqual(job['text'], '浮亏：51.20 美元\n阈值：50.00 美元\n时间：2001-09-11 00:00:00')
             self.assertTrue(migrated.authorized(job['id'], now=420))
             migrated.finish(job['id'], now=420)
             self.assertTrue(any('第 2 次' in row['result'] for row in migrated.history()))

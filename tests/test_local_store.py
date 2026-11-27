@@ -141,7 +141,7 @@ class LocalAccountTests(unittest.TestCase):
         self.assertFalse(self.row(new)['attached'])
         self.assertEqual(new, self.adopt(self.login_b))
 
-    def test_rename_redacts_outgoing_name_preserves_old_history_and_prevents_alias_collisions(self):
+    def test_rename_keeps_alias_local_preserves_old_history_and_prevents_alias_collisions(self):
         key = self.adopt()
         self.store.add_target('授权邮件', 'smtp', 'ma')
         self.store.update_account(key, target_ids=['ma'])
@@ -154,9 +154,12 @@ class LocalAccountTests(unittest.TestCase):
         self.store.sample(key, self.login_a, self.server, 'USD', 5, now=105)
         self.store.sample(key, self.login_a, self.server, 'USD', -62, now=400)
         second_job = self.store.claim(now=400)
-        self.assertIn(default, first_job['text'])
+        self.assertNotIn(default, first_job['text'])
+        self.assertNotIn('账户备注', first_job['text'])
         self.assertIn('MT5 账号：' + self.login_a, second_job['text'].splitlines())
-        self.assertIn('账户备注：前缀••••2345', second_job['text'].splitlines())
+        self.assertNotIn('前缀', second_job['text'])
+        self.assertNotIn('账户备注', second_job['text'])
+        self.assertEqual(self.store.history()[0]['account'], '前缀' + self.login_a)
         self.assertEqual(self.store.history()[-1]['account'], default)
         duplicate = self.adopt('900002345', path=self.second)
         with self.assertRaisesRegex(ValueError, '不同的备注'):

@@ -55,7 +55,9 @@ class SpugRoutingTests(unittest.TestCase):
         self.assertIn('51.20 美元', mail['loss'])
         self.assertIn('阈值：', mail['margin'])
         for category in ('loss','margin','outage','test'):
-            for private in (self.login, self.server, self.alias, 'SYNTHETIC-VPS'):
+            self.assertNotIn(self.alias, mail[category])
+            self.assertNotIn('账户备注', mail[category])
+            for private in (self.login, self.server, 'SYNTHETIC-VPS'):
                 self.assertIn(private, mail[category])
                 self.assertNotIn(private, actual[category])
         self.assertNotIn(self.login, mail['config_test'])

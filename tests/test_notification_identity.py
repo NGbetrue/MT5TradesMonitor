@@ -20,10 +20,9 @@ class NotificationIdentityTests(unittest.TestCase):
         for kind in ('qq', 'smtp', 'webhook', 'feishu'):
             self.store.add_target('已授权 ' + kind, kind, kind)
 
-    def check_identity(self, text, alias='授权账户甲', machine='VPS-ALPHA'):
-        self.assertEqual(text.splitlines()[:4], [f'账户备注：{alias}', f'MT5 账号：{self.login}',
-                                                f'MT5 服务器：{self.server}', f'监控 VPS：{machine}'])
-        for private in ('test-terminal-private', 'terminal64.exe', '持仓', '余额', '密码', '授权码', 'Windows 用户'):
+    def check_identity(self, text, machine='VPS-ALPHA'):
+        self.assertEqual(text.splitlines()[:3], [f'MT5 账号：{self.login}', f'MT5 服务器：{self.server}', f'监控 VPS：{machine}'])
+        for private in ('账户备注', '授权账户甲', '新备注', 'test-terminal-private', 'terminal64.exe', '持仓', '余额', '密码', '授权码', 'Windows 用户'):
             self.assertNotIn(private, text)
 
     def test_all_direct_channels_share_the_same_identity_and_financial_reading(self):
@@ -64,7 +63,7 @@ class NotificationIdentityTests(unittest.TestCase):
         self.assertNotIn('SENTINEL', job['text'])
         self.assertNotIn('美元', job['text'])
 
-    def test_direct_email_and_retry_keep_original_machine_and_alias_across_restart(self):
+    def test_direct_email_and_retry_keep_original_machine_and_hide_alias_across_restart(self):
         self.store.update_account(self.account, target_ids=['qq', 'smtp'])
         self.store.sample(self.account, self.login, self.server, 'USD', -50, now=100)
         primary = self.store.claim(100)
@@ -95,10 +94,40 @@ class NotificationIdentityTests(unittest.TestCase):
         self.store.sample(self.account, self.login, self.server, 'USD', 5, now=101)
         self.store.sample(self.account, self.login, self.server, 'USD', -52, now=102)
         new = self.store.claim(102)
-        self.check_identity(new['text'], '新备注', 'VPS-BETA')
+        self.check_identity(new['text'], 'VPS-BETA')
         saved_old = self.store._db.execute('SELECT text FROM deliveries WHERE id=?', (old['id'],)).fetchone()[0]
         self.assertEqual(saved_old, old['text'])
         self.check_identity(saved_old)
+
+    def test_290_pending_and_retry_omit_only_the_old_alias_line_while_sent_history_is_unchanged(self):
+        self.store.update_account(self.account, target_ids=['qq', 'smtp', 'webhook'])
+        self.store.sample(self.account, self.login, self.server, 'USC', -5120, now=100)
+        sent = self.store.claim(100)
+        self.assertEqual(sent['kind'], 'qq')
+        self.assertTrue(self.store.authorized(sent['id'], now=100))
+        self.store.finish(sent['id'], now=100)
+        failed = self.store.claim(100)
+        self.assertEqual(failed['kind'], 'smtp')
+        self.assertTrue(self.store.authorized(failed['id'], now=100))
+        self.store.finish(failed['id'], 'SMTP 连接失败', now=100)
+        expected = (f'MT5 账号：{self.login}\nMT5 服务器：{self.server}\n监控 VPS：VPS-ALPHA\n'
+                    '浮亏：51.20 美元\n阈值：50.00 美元\n时间：2026-03-10 12:04:45')
+        old_text = '账户备注：授权账户甲\n' + expected
+        self.store._db.execute('UPDATE deliveries SET text=?', (old_text,))
+        self.store.rename_account(self.account, '新备注')
+        self.machine.side_effect = AssertionError('已有正文不能按当前账户或机器重新生成。')
+        self.store.close()
+        self.store = Store(self.db_path)
+        self.store.mark_waiting()
+        for stamp, kind in ((101, 'webhook'), (400, 'smtp')):
+            job = self.store.claim(stamp)
+            self.assertEqual((job['kind'], job['text']), (kind, expected))
+            self.assertTrue(self.store.authorized(job['id'], now=stamp))
+            self.store.finish(job['id'], now=stamp)
+        self.assertIsNone(self.store.claim(10**12))
+        old_history = next(row for row in self.store.history() if row['channel'].startswith('QQ'))
+        self.assertEqual((old_history['message'], old_history['account']), (old_text, '授权账户甲'))
+        self.assertIn('已受理', old_history['result'])
 
     def test_margin_is_two_decimal_display_only_and_comparison_uses_raw_values(self):
         self.store.update_account(self.account, target_ids=['qq'], margin_threshold='150.0041')
