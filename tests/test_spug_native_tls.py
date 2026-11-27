@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-from monitor.spug_tls import create_context
+from monitor.tls import create_context
 
 
 HOST = 'local-spug-test.invalid'

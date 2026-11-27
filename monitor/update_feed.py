@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import re
+import socket
+import ssl
 import stat
 import tempfile
 import time
@@ -13,10 +15,12 @@ from http.client import HTTPException
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
 from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from . import tls
 
 
 REPOSITORY = 'NGbetrue/MT5TradesMonitor'
@@ -171,13 +175,44 @@ class _GithubRedirect(HTTPRedirectHandler):
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
+def _github_opener():
+    return build_opener(_GithubRedirect(), HTTPSHandler(context=tls.create_context()))
+
+
 def _open(url):
     kind = _endpoint(url)
     if kind not in ('asset', 'api'):
         raise UpdateError('更新来源无效。')
     accept = 'application/vnd.github+json' if kind == 'api' else 'application/octet-stream'
     req = Request(url, headers={'Accept': accept, 'Accept-Encoding': 'identity', 'User-Agent': 'MT5TradesMonitor-Updater'})
-    return build_opener(_GithubRedirect()).open(req, timeout=10)
+    return _github_opener().open(req, timeout=10)
+
+
+def _network_error(url, error):
+    if _endpoint(url) == 'api':
+        stage = '查询版本（GitHub API）'
+    elif url.endswith('/' + MANIFEST_NAME):
+        stage = '下载更新清单'
+    elif url.endswith('/' + SIGNATURE_NAME):
+        stage = '下载清单签名'
+    else:
+        stage = '下载安装包'
+    while isinstance(error, URLError) and isinstance(error.reason, Exception) and error.reason is not error:
+        error = error.reason
+    reason = tls.verification_reason(error)
+    if reason:
+        detail = tls.REASONS[reason]
+    elif isinstance(error, tls.ContextUnavailable):
+        detail = tls.REASONS['tls_backend']
+    elif isinstance(error, ssl.SSLError):
+        detail = tls.REASONS['tls_handshake']
+    elif isinstance(error, socket.gaierror):
+        detail = '域名解析失败，请检查 DNS 和代理设置'
+    elif isinstance(error, TimeoutError):
+        detail = '连接超时，请检查出站网络和代理设置'
+    else:
+        detail = '网络连接失败，请检查出站网络和代理设置'
+    return UpdateError(f'{stage}失败：{detail}。')
 
 
 @contextmanager
@@ -192,15 +227,15 @@ def _response(url, cancel):
             if error.code in (403, 429):
                 raise UpdateError('GitHub 拒绝请求或暂时限流，请稍后再试。') from None
             raise UpdateError(f'GitHub 返回 HTTP {error.code}，更新未完成。') from None
-    except (OSError, HTTPException, URLError):
-        raise UpdateError('无法安全连接 GitHub，请检查网络并稍后重试。') from None
+    except (OSError, HTTPException, tls.ContextUnavailable) as error:
+        raise _network_error(url, error) from None
     with reply:
         if reply.status != 200 or (reply.geturl() != url and not _redirect_allowed(url, reply.geturl())):
             raise UpdateError('更新服务返回了意外的响应，未使用该文件。')
         yield reply
 
 
-def _chunks(reply, limit, cancel, *, exact=None):
+def _chunks(reply, limit, cancel, *, url, exact=None):
     if reply.headers.get('Content-Encoding', 'identity').lower() != 'identity':
         raise UpdateError('更新服务返回了不支持的编码。')
     declared = reply.headers.get('Content-Length')
@@ -218,8 +253,8 @@ def _chunks(reply, limit, cancel, *, exact=None):
             raise UpdateError('下载超时，原程序未变更。')
         try:
             chunk = reply.read1(min(_CHUNK, limit - received + 1))
-        except (OSError, HTTPException, URLError):
-            raise UpdateError('下载中断，请检查网络并重试。') from None
+        except (OSError, HTTPException) as error:
+            raise _network_error(url, error) from None
         if not chunk:
             break
         received += len(chunk)
@@ -232,7 +267,7 @@ def _chunks(reply, limit, cancel, *, exact=None):
 
 def _small(url, limit, cancel):
     with _response(url, cancel) as reply:
-        return b''.join(_chunks(reply, limit, cancel))
+        return b''.join(_chunks(reply, limit, cancel, url=url))
 
 
 def _release_version(release, *, pilot):
@@ -353,8 +388,9 @@ def _download(cache_dir, current_version, cancel, channel, progress):
         digest, received = hashlib.sha256(), 0
         if progress is not None:
             progress(0, size)
-        with _response(url + name, cancel) as reply, (stage / name).open('xb') as dest:
-            for chunk in _chunks(reply, size, cancel, exact=size):
+        archive_url = url + name
+        with _response(archive_url, cancel) as reply, (stage / name).open('xb') as dest:
+            for chunk in _chunks(reply, size, cancel, url=archive_url, exact=size):
                 dest.write(chunk)
                 digest.update(chunk)
                 received += len(chunk)

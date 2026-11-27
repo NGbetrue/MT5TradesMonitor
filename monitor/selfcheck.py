@@ -23,17 +23,21 @@ def _load_extensions():
         raise RuntimeError("无法加载 MT5 组件")
 
 
-def _verify_spug_tls():
+def _verify_tls():
     import ssl
-    from .spug_tls import create_context
+    from urllib.request import HTTPSHandler
+    from .tls import create_context
+    from .update_feed import _github_opener
 
-    context = create_context()
-    if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED or context.minimum_version < ssl.TLSVersion.TLSv1_2:
-        raise RuntimeError('Spug 的 TLS 安全设置不正确')
-    if sys.platform == 'win32':
-        from truststore import SSLContext
-        if not isinstance(context, SSLContext):
-            raise RuntimeError('Spug 未使用 Windows 证书验证')
+    github_https, = (handler for handler in _github_opener().handlers if isinstance(handler, HTTPSHandler))
+    for context in (create_context(), github_https._context):
+        if (context is None or not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED
+                or context.minimum_version < ssl.TLSVersion.TLSv1_2):
+            raise RuntimeError('TLS 安全设置不正确')
+        if sys.platform == 'win32':
+            from truststore import SSLContext
+            if not isinstance(context, SSLContext):
+                raise RuntimeError('未使用 Windows 证书验证')
 
 
 def _verify_spawn():
@@ -274,8 +278,8 @@ def run_self_check(app):
             _verify_schedule(Path(temporary))
         stage = "独立进程加载 MT5 组件"
         _verify_spawn()
-        stage = '离线加载 Spug 证书验证组件'
-        _verify_spug_tls()
+        stage = '离线检查 Spug 和 GitHub 更新器的证书验证设置'
+        _verify_tls()
     except Exception as error:
         _report(f"自检失败：{stage}（{type(error).__name__}）。")
         return 1

@@ -9,7 +9,7 @@ import re
 import ssl
 from urllib.parse import unquote_to_bytes, urlsplit
 
-from . import spug_tls
+from . import tls
 
 
 class SpugError(ValueError):
@@ -19,7 +19,7 @@ class SpugError(ValueError):
 CHANNELS = ('wx_mp', 'voice', 'mail', 'app')
 TITLES = {'loss': '浮亏告警', 'margin': '保证金告警', 'outage': '数据中断', 'test': '通知测试', 'config_test': '通知测试'}
 GROUP_REASONS = {
-    **spug_tls.REASONS, 'connect': '未能连接平台，请检查网络和 DNS', 'credentials': '凭据或渠道未获授权',
+    **tls.REASONS, 'connect': '未能连接平台，请检查网络和 DNS', 'credentials': '凭据或渠道未获授权',
     'ip': '请检查 VPS 出口 IP 白名单', 'balance': '请检查 Spug 余额或套餐额度', 'binding': '请检查此通道的绑定和启用状态',
     'rate': '平台限频', 'rejected': '平台拒绝本次请求，请检查 IP 白名单、通道权限和余额', 'redirect': '已拒绝重定向',
     'reply': '平台未返回可确认回执', 'interrupted': '请求后连接中断',
@@ -159,14 +159,14 @@ def _verified_connection():
     connection = None
     try:
         try:
-            context = spug_tls.create_context()
-        except spug_tls.ContextUnavailable:
+            context = tls.create_context()
+        except tls.ContextUnavailable:
             raise _ConnectFailure('tls_backend') from None
         try:
             connection = http.client.HTTPSConnection(_HOST, timeout=_TIMEOUT, context=context)
             connection.connect()
         except (OSError, http.client.HTTPException) as error:
-            reason = spug_tls.verification_reason(error)
+            reason = tls.verification_reason(error)
             raise _ConnectFailure(reason or ('tls_handshake' if isinstance(error, ssl.SSLError) else 'connect')) from None
         except (ValueError, RuntimeError, AttributeError):
             raise _ConnectFailure('tls_handshake') from None

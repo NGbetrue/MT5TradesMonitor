@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from monitor import notify, spug, spug_tls
+from monitor import notify, spug, tls
 from monitor.store import Store
 
 
@@ -194,7 +194,7 @@ class SpugTests(unittest.TestCase):
             guarded.assert_not_called()
 
     def test_missing_windows_verifier_never_falls_back_or_exposes_an_import_error(self):
-        with (patch.object(spug_tls.sys, 'platform', 'win32'), patch.dict(sys.modules, {'truststore': None}),
+        with (patch.object(tls.sys, 'platform', 'win32'), patch.dict(sys.modules, {'truststore': None}),
               patch.object(ssl, 'create_default_context') as fallback):
             with self.assertRaisesRegex(spug.SpugError, '安全连接组件不可用') as caught:
                 spug.check_tls()
@@ -204,9 +204,9 @@ class SpugTests(unittest.TestCase):
             self.https.assert_not_called()
 
     def test_nonwindows_retains_stdlib_verified_tls_without_loading_truststore(self):
-        with (patch.object(spug_tls.sys, 'platform', 'linux'), patch.dict(sys.modules, {'truststore': None}),
+        with (patch.object(tls.sys, 'platform', 'linux'), patch.dict(sys.modules, {'truststore': None}),
               patch.object(ssl, 'create_default_context', wraps=ssl.create_default_context) as standard):
-            context = spug_tls.create_context()
+            context = tls.create_context()
         standard.assert_called_once_with()
         self.assertTrue(context.check_hostname)
         self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)

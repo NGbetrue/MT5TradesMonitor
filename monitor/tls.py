@@ -1,4 +1,4 @@
-"""Spug 专用的 TLS 上下文及可存入通知记录的诊断。"""
+"""Spug 和 GitHub 更新使用的 TLS 验证与诊断。"""
 
 import ssl
 import sys
@@ -7,7 +7,7 @@ import sys
 REASONS = {
     'tls': 'TLS 证书验证失败，请核对 VPS 时间和受信任的证书',
     'tls_time': '证书已过期或尚未生效，请核对 VPS 日期、时间和时区',
-    'tls_host': '证书与 push.spug.cc 域名不匹配，请检查 DNS 或 HTTPS 代理',
+    'tls_host': '证书与请求的域名不匹配，请检查 DNS 或 HTTPS 代理',
     'tls_chain': '证书链不完整或不受系统信任，请检查系统根证书更新及 HTTPS 代理',
     'tls_revoked': '证书已吊销，请勿继续使用此连接',
     'tls_revocation': '无法核实证书的吊销状态，请检查证书验证服务是否可访问',
