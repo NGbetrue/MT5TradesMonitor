@@ -1,0 +1,31 @@
+.venv/
+.venv-*/
+__pycache__/
+*.py[cod]
+build/
+dist/
+.pytest_cache/
+.coverage
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.dpapi
+*.log
+.env
+.env.*
+!.env.example
+
+# Exported settings may have any JSON filename and contain notification credentials.
+*.json
+*.mt5cfg
+credentials/
+
+# Keep local secrets and release-signing private keys out of source control.
+secrets/
+private-keys/
+*.key
+*.pem
+*.pfx
+*.p12
+*.ppk
